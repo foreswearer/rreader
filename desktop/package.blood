@@ -1,0 +1,11 @@
+/// The desktop window, for macOS and Linux.
+Package {
+    name: "desktop"
+    version: "0.2.0"
+    entry: "desktop.main"
+    deps: [
+        Dep { name: "rreader" },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+    ]
+}

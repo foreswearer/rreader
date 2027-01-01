@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Cuts Lora (SIL Open Font License) down to the book faces this app embeds, and writes
-app/font_data.blood. Needs fonttools. Usage: make_fonts.py Lora-Variable.ttf Lora-Italic-Variable.ttf
+desktop/fonts.blood. Needs fonttools. Usage: make_fonts.py Lora-Variable.ttf Lora-Italic-Variable.ttf
 
 Lora's name is reserved by its licence, so the changed fonts are called "Rreader Serif"."""
 import base64, io, sys
@@ -32,8 +32,12 @@ def cut(path, weight, style):
     return out.getvalue()
 
 faces = [("REGULAR", cut(sys.argv[1], 400, "Regular")), ("ITALIC", cut(sys.argv[2], 400, "Italic")), ("BOLD", cut(sys.argv[1], 700, "Bold"))]
-text = '/// The book faces, as base64. Written by tools/make_fonts.py; do not edit.\n/// "Rreader Serif" is cut from Lora, under the SIL Open Font License: see assets/OFL.txt.\nnamespace rreader.fonts\n'
+text = '/// The book faces, as base64. Written by tools/make_fonts.py; do not edit.\n/// "Rreader Serif" is cut from Lora, under the SIL Open Font License: see assets/OFL.txt.\nnamespace desktop.fonts\n'
 for name, data in faces:
     print(name, len(data))
     text += f'\npub const {name}: str = "{base64.b64encode(data).decode()}"\n'
-(root / "app" / "font_data.blood").write_text(text)
+for name, data in faces:
+    out = root / "android" / "assets" / "fonts"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"{name.lower()}.ttf").write_bytes(data)
+(root / "desktop" / "fonts.blood").write_text(text)

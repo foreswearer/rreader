@@ -1,6 +1,6 @@
 Copyright 2011 The Lora Project Authors (https://github.com/cyrealtype/Lora-Cyrillic), with Reserved Font Name "Lora".
 
-"Rreader Serif", embedded in app/font_data.blood, is a subset of Lora made by tools/make_fonts.py.
+"Rreader Serif", in desktop/fonts.blood and android/assets/fonts, is a subset of Lora made by tools/make_fonts.py.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

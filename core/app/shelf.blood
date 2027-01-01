@@ -64,18 +64,3 @@ pub fn Shelf.recall(s: Shelf, path: str) -> rreader.book.Place {
     for b in s.books { if b.path == path { return rreader.book.Place { block: b.block, at: b.at } } }
     rreader.book.Place {}
 }
-
-/// Writes the embedded fonts to disk, where the window system can load them, and names the files.
-pub fn font_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let folder = "$dir/fonts"
-    std.sys.Fs.make_dir_all(folder)?
-    let out: Vec<str> = []
-    for f in [("serif-regular-1.ttf", rreader.fonts.REGULAR), ("serif-italic-1.ttf", rreader.fonts.ITALIC), ("serif-bold-1.ttf", rreader.fonts.BOLD)] {
-        let path = "$folder/${f.0}"
-        let data = std.enc.base64_decode_vec(f.1, .Standard) ?? []
-        let there = (try std.sys.Fs.stat(path)).ok()
-        if !(there is .Some(s) && s.len == data.len()) { std.sys.Fs.write(path, data)? }
-        out.push(move path)
-    }
-    move out
-}

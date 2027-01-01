@@ -7,6 +7,8 @@ pub enum Msg {
     Open { path: str }
     Folder { path: str }
     ToShelf
+    /// Asks Android for a file.
+    Pick
     Forget { path: str }
     Turn { by: i64 }
     Start
@@ -32,6 +34,8 @@ pub enum Todo {
     Nothing
     Open { path: str }
     List { path: str }
+    Delete { path: str }
+    Pick
 }
 
 pub struct Found {
@@ -60,8 +64,18 @@ pub struct State {
     pub w: f32 = 1180.0
     pub h: f32 = 800.0
     pub stale: bool = false
+    /// Whether this is a touch screen: larger targets, taps and swipes that turn pages, and the
+    /// system's own file picker and keyboard.
+    pub touch: bool = false
+    /// Room the screen's edges need: status bar, gesture bar, notch.
+    pub safe: ui.Insets = ui.Insets.zero()
+    /// The search field as the system keyboard has it: its selection and its revision.
+    pub field: ui.doc.Selection = ui.doc.Selection {}
+    pub field_rev: u64 = 0
     /// In a narrow window, whether the index covers the page.
     pub peek: bool = false
+    /// Whether the index has just opened and should show the current chapter.
+    pub reveal: bool = false
     /// Whether drawings need the new text colour.
     pub repaint: bool = false
     /// Whether there is something new to remember.
@@ -83,7 +97,12 @@ pub struct Shown {
 pub const SIDE: f32 = 300.0
 pub const BAR: f32 = 50.0
 pub const FOOT: f32 = 46.0
-pub const ROW: f32 = 32.0
+
+/// How tall a row of the index is: a fingertip's width on a touch screen.
+pub fn State.row(s: State) -> f32 { if s.touch { 48.0 } else { 32.0 } }
+
+/// How wide the index column is.
+pub fn State.side_width(s: State) -> f32 { if s.is_narrow() { s.w } else { SIDE + s.safe.left } }
 
 /// Where things sit in the window.
 @derive(Copy)
@@ -99,10 +118,10 @@ pub fn State.is_narrow(s: State) -> bool { s.w < 640.0 }
 
 pub fn State.frame(s: State) -> Frame {
     let size = s.shelf.size.to_f32()
-    let side = if s.shelf.index_open && !s.is_narrow() { SIDE } else { 0.0 }
-    let area = s.w - side
+    let side = if s.shelf.index_open && !s.is_narrow() { s.side_width() } else { 0.0 }
+    let area = s.w - side - s.safe.right - if side > 0.0 { 0.0 } else { s.safe.left }
     let gutter = size * 3.6
-    let edge: f32 = if area < 560.0 { 28.0 } else { 64.0 }
+    let edge: f32 = if s.touch && area < 560.0 { 22.0 } else if area < 560.0 { 28.0 } else { 64.0 }
     let most = size * 33.0
     // Two pages side by side once each can hold a comfortable line.
     let two = area - edge * 2.0 - gutter >= size * 25.0 * 2.0
@@ -113,9 +132,12 @@ pub fn State.frame(s: State) -> Frame {
         two
         gutter
         margin: (area - used) / 2.0
-        column: rreader.page.Column { width: std.f32.floor(width), height: std.num.max(s.h - BAR - FOOT - 44.0, size * 6.0), size }
+        column: rreader.page.Column { width: std.f32.floor(width), height: std.num.max(s.h - s.safe.top - s.safe.bottom - BAR - FOOT - if s.touch { 20.0 } else { 44.0 }, size * 6.0), size }
     }
 }
+
+/// Whether the index stands beside the page or over it.
+pub fn State.shows_side(s: State) -> bool { if s.is_narrow() { s.peek } else { s.shelf.index_open } }
 
 pub fn State.step(s: State) -> u64 { if s.frame().two { 2 } else { 1 } }
 
@@ -186,9 +208,12 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.trouble = ""
             s.todo = .List { path: s.folder.clone() }
         }
+        .Pick => { s.todo = .Pick }
         .Forget { path } => {
             s.shelf.books.retain { b => b.path != path }
             s.moved = true
+            // On a phone the shelf holds the app's own copy of each book.
+            if s.touch { s.todo = .Delete { path: move path } }
         }
         .Turn { by } => { if s.screen is .Book { turn(mut s, by) } }
         .Start => { if s.screen is .Book { jump(mut s, rreader.book.Place {}) } }
@@ -201,6 +226,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Go { block, at, end } => {
             s.lit = if end > at { .Some((block, at, end)) } else { .None }
             s.peek = false
+            cmds.focus(ui.Id.none())
             jump(mut s, rreader.book.Place { block, at })
         }
         .Back => {
@@ -213,6 +239,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ToggleIndex => {
             if s.is_narrow() {
                 s.peek = !s.peek
+                if s.peek { s.reveal = true }
+                cmds.focus(ui.Id.none())
                 return
             }
             s.shelf.index_open = !s.shelf.index_open
@@ -247,8 +275,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.query = ""
                 s.hits = []
                 s.lit = .None
-            } else {
+            } else if s.peek {
                 s.peek = false
+            } else if s.touch && s.screen is .Book {
+                s.screen = .Shelf
+                s.trouble = ""
             }
         }
         .Wheel { dy, ns } => {
@@ -288,11 +319,14 @@ pub fn search_id() -> ui.Id { ui.key("root").child("side").child("find").child("
 /// How far the index must scroll to bring the current chapter into view, given how far it is
 /// scrolled now. `.None` leaves it alone.
 pub fn State.index_scroll(s: State, now: f32) -> Option<f32> {
-    if !(s.screen is .Book) || !s.shelf.index_open || !s.query.is_empty() { return .None }
+    if !(s.screen is .Book) || !s.query.is_empty() || !s.shows_side() { return .None }
     let .Some(i) = s.entry() else { return .None }
-    let view = s.h - 122.0
-    let most = s.book.index.len().to_f32() * ROW + 14.0 - view
-    let y = i.to_f32() * ROW
-    if most <= 0.0 || (y >= now && y + ROW <= now + view) { return .None }
+    let view = s.h - s.safe.top - 122.0 - if s.is_narrow() { 44.0 } else { 0.0 }
+    let most = s.book.index.len().to_f32() * s.row() + 14.0 + s.safe.bottom - view
+    let y = i.to_f32() * s.row()
+    if most <= 0.0 || (y >= now && y + s.row() <= now + view) { return .None }
     .Some(std.num.clamp(y - view * 0.4, 0.0, most))
 }
+
+/// Whether Android's Back has something to do here besides leaving the app.
+pub fn State.goes_back(s: State) -> bool { s.screen is .Book }

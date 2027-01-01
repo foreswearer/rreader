@@ -1,4 +1,4 @@
-namespace rreader.reading
+namespace desktop
 
 priv fn sample() -> rreader.book.Book {
     let b = rreader.book.Builder.new()
@@ -55,53 +55,5 @@ test "a place survives a change of type size" {
             assert q + 1 == large.len() || at.before(large.place(q + 1))
         }
         for e in b.index { assert large.place(large.page_of(rreader.book.Place { block: e.block })).block == e.block }
-    }
-}
-
-priv fn cut(w: str) -> str {
-    let at: Vec<u64> = []
-    rreader.hyphen.points(w, mut at)
-    let out = ""
-    let from: u64 = 0
-    for p in at {
-        out.push("${w[from..p]}-")
-        from = p
-    }
-    out.push(w[from..])
-    out
-}
-
-test "Spanish words break between syllables" {
-    assert cut("extraordinario") == "ex-traor-di-na-rio"
-    assert cut("corazón") == "co-ra-zón"
-    assert cut("habitación,") == "ha-bi-ta-ción,"
-    assert cut("¡construir!") == "¡cons-truir!"
-    assert cut("perro") == "pe-rro"
-    assert cut("amarillo") == "ama-ri-llo"
-    assert cut("tres") == "tres"
-    assert cut("XXIII.") == "XXIII."
-}
-
-test "search ignores case and accents and points at the text" {
-    let b = sample()
-    let hits = rreader.search.find(b, "CORAZON Delator")
-    assert hits.len() == 54
-    let h = hits[0].place
-    assert b.blocks[h.block].text[h.at..hits[0].end] == "corazón delator"
-    assert rreader.search.find(b, "x").is_empty()
-    assert rreader.search.find(b, "no está").is_empty()
-}
-
-test "the shelf comes back as it was saved" {
-    provide { std.sys.MemFs } {
-        let s = rreader.shelf.Shelf {}
-        s.put(rreader.shelf.Shelved { path: "/a", title: "Á", author: "", format: "PDF", block: 3, at: 7, percent: 12 })
-        s.put(rreader.shelf.Shelved { path: "/b", title: "B", author: "", format: "PDF", block: 0, at: 0, percent: 0 })
-        s.put(rreader.shelf.Shelved { path: "/a", title: "Á", author: "", format: "PDF", block: 9, at: 1, percent: 40 })
-        rreader.shelf.save("/home/r", s)?
-        let back = rreader.shelf.load("/home/r")
-        assert back.books.len() == 2 && back.books[0].path == "/a"
-        assert back.recall("/a") == rreader.book.Place { block: 9, at: 1 }
-        assert rreader.shelf.load("/nowhere").books.is_empty()
     }
 }

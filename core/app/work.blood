@@ -1,0 +1,173 @@
+/// The work behind the screens that touches files or the display: shared by the desktop and Android
+/// apps.
+namespace rreader.app
+
+pub fn read_book(path: str) -> rreader.book.Book needs { std.sys.Fs } fails { rreader.book.Unreadable } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail rreader.book.Unreadable { why: "$path cannot be opened. It may have been moved, or you may not have permission to read it." }
+    }
+    rreader.formats.decode(data, path)?
+}
+
+pub fn list_folder(mut s: State, path: str) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => {
+            s.trouble = "$path cannot be opened."
+            return
+        }
+    }
+    s.folder = path.clone()
+    s.found = []
+    for e in all {
+        if e.hidden || e.name.starts_with(".") { continue }
+        let folder = e.kind is .Dir
+        if e.kind is .Symlink && (try std.sys.Fs.stat(std.path.join(path, e.name))).ok() is .Some(st) { folder = st.kind is .Dir }
+        if folder || rreader.formats.is_book_name(e.name) { s.found.push(Found { name: e.name.clone(), folder }) }
+    }
+    // Books first, then folders, each by name.
+    s.found.sort_by { a, b =>
+        if a.folder != b.folder {
+            if a.folder { Ordering.Greater } else { Ordering.Less }
+        } else {
+            std.text.lower(a.name).cmp(std.text.lower(b.name))
+        }
+    }
+}
+
+pub fn open_book(mut s: State, path: str) needs { std.sys.Fs } {
+    let full = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    s.book = read_book(full) catch {
+        rreader.book.Unreadable { why } => {
+            s.trouble = move why
+            s.screen = .Shelf
+            return
+        }
+    }
+    s.trouble = ""
+    s.place = s.shelf.recall(full)
+    if s.place.block >= s.book.blocks.len() { s.place = rreader.book.Place {} }
+    s.path = move full
+    s.screen = .Book
+    s.trail = []
+    s.query = ""
+    s.hits = []
+    s.lit = .None
+    s.stale = true
+    s.moved = true
+}
+
+/// Brings the shelf up to date and saves it.
+pub fn remember(mut s: State, dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.screen is .Book {
+        let percent = (s.progress() * 100.0 + 0.5).to_u64()
+        s.shelf.put(rreader.shelf.Shelved { path: s.path.clone(), title: s.book.title.clone(), author: s.book.author.clone(), format: s.book.format.clone(), block: s.place.block, at: s.place.at, percent })
+    }
+    s.shelf.folder = s.folder.clone()
+    // Reading goes on even if the disk is full.
+    rreader.shelf.save(dir, s.shelf) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("rreader: your place could not be saved to $path") }
+    s.moved = false
+}
+
+priv fn picture_size(b: rreader.book.Book, i: u64) -> (f32, f32) {
+    if i >= b.pictures.len() { return (0.0, 0.0) }
+    match image.probe(b.pictures[i], image.Caps.default()) {
+        .Some(h) => (h.w.to_f32() * 0.75, h.h.to_f32() * 0.75)
+        .None => (0.0, 0.0)
+    }
+}
+
+/// Ornaments and other black-on-white drawings take the colour of the text, with the white left
+/// out, so that they sit on any page colour. Other pictures stay as they are.
+priv fn tinted(pic: image.Image, ink: u32) -> image.Image {
+    let n = pic.pixels.len() / 4
+    let white: u64 = 0
+    for i in 0..n {
+        let r = pic.pixels[i * 4].to_i64()
+        let g = pic.pixels[i * 4 + 1].to_i64()
+        let b = pic.pixels[i * 4 + 2].to_i64()
+        if r - g > 14 || g - r > 14 || g - b > 14 || b - g > 14 { return pic.clone() }
+        if r > 225 { white += 1 }
+    }
+    if white * 2 < n && !(n < 40_000) { return pic.clone() }
+    let out = pic.clone()
+    let r = (ink >> 16).to_u8()
+    let g = (ink >> 8).to_u8()
+    let b = ink.to_u8()
+    for i in 0..n {
+        let dark = 255 - pic.pixels[i * 4 + 1].to_u32()
+        let a = dark * pic.pixels[i * 4 + 3].to_u32() / 255
+        out.pixels[i * 4] = r
+        out.pixels[i * 4 + 1] = g
+        out.pixels[i * 4 + 2] = b
+        out.pixels[i * 4 + 3] = a.to_u8()
+    }
+    move out
+}
+
+priv fn upload(host: u64, p: image.Image) -> ui.ImageId needs { ui.WindowHost } {
+    ui.ImageId { raw: ui.WindowHost.image(host, 0, p.pixels, p.w.to_u64(), p.h.to_u64()).to_u32() }
+}
+
+/// Decodes and uploads the pictures on show. Returns whether any is new.
+pub fn load_pictures(mut s: State, host: u64, scale: f32) -> bool needs { ui.WindowHost } {
+    let fresh = false
+    // A phone holds few pictures at once, so let go of the ones on other pages first.
+    let kept = on_show(s)
+    for n in s.shown.keys() {
+        if kept.contains(n) { continue }
+        if s.shown.remove(n) is .Some(x) {
+            if !x.image.is_none() { let _ = ui.WindowHost.release_image(host, x.image.raw.to_u64()) }
+        }
+    }
+    for p in s.page..(s.page + s.step()) {
+        let (a, z) = s.pages.lines_of(p)
+        for i in a..z {
+            let line = s.pages.lines[i]
+            if !(line.kind is .Picture) { continue }
+            let n = s.book.blocks[line.block].picture
+            if s.shown.contains(n) { continue }
+            let id = ui.ImageId.none()
+            let full = (try image.decode(s.book.pictures[n], image.Caps.default())).ok()
+            if full is .Some(pic) {
+                let pic = tinted(pic, look_of(s.shelf.look).ink_rgb)
+                // Shrinking here looks better than leaving it to the graphics card.
+                let w = std.num.max((line.pw * scale).to_u32(), 1)
+                let h = std.num.max((line.ph * scale).to_u32(), 1)
+                let small = if w < pic.w { (try image.resize(pic, w, h)).ok() } else { Option<image.Image>.None }
+                if small is .Some(x) {
+                    id = upload(host, x)
+                } else {
+                    id = upload(host, pic)
+                }
+            }
+            s.shown.insert(n, Shown { image: id })
+            fresh = true
+        }
+    }
+    fresh
+}
+
+/// The pictures on the pages in view.
+priv fn on_show(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in s.page..(s.page + s.step()) {
+        let (a, z) = s.pages.lines_of(p)
+        for i in a..z { if s.pages.lines[i].kind is .Picture { out.push(s.book.blocks[s.pages.lines[i].block].picture) } }
+    }
+    move out
+}
+
+pub fn drop_pictures(mut s: State, host: u64) needs { ui.WindowHost } {
+    for x in s.shown.values_view() { if !x.image.is_none() { let _ = ui.WindowHost.release_image(host, x.image.raw.to_u64()) } }
+    s.shown.clear()
+}
+
+pub fn layout(mut s: State, host: u64) needs { ui.WindowHost } {
+    let sizes: Vec<(f32, f32)> = []
+    for i in 0..s.book.pictures.len() { sizes.push(picture_size(s.book, i)) }
+    let text = ui.engine.HostText { handle: host, path_breaks: false }
+    s.pages = rreader.page.compose(s.book, s.frame().column, sizes, .Some(text))
+    s.settle()
+    drop_pictures(mut s, host)
+}
+

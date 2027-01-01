@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An open book with the index's ribbon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FCFCFA" android:pathData="M52,40 C46,35 37,34 29,35 L29,70 C37,69 46,70 52,75 Z" />
+    <path android:fillColor="#FCFCFA" android:pathData="M56,40 C62,35 71,34 79,35 L79,70 C71,69 62,70 56,75 Z" />
+    <path android:fillColor="#E0B65C" android:pathData="M66,34.5 L72,34.3 L72,54 L69,50.5 L66,54 Z" />
+</vector>

@@ -1,0 +1,29 @@
+// Lets the Blood side ask the Activity for something: a file, or a change of status bar.
+#include <jni.h>
+#include <stdint.h>
+
+static JavaVM *g_vm;
+static jclass g_activity;
+static jmethodID g_ask;
+
+// Called from JNI_OnLoad, while the app's own class loader is current.
+int32_t rreader_phone_load(uint64_t vm) {
+    g_vm = (JavaVM *)(uintptr_t)vm;
+    JNIEnv *env = NULL;
+    if ((*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return 0;
+    jclass c = (*env)->FindClass(env, "io/github/foreswearer/rreader/MainActivity");
+    if (!c) return 0;
+    g_activity = (*env)->NewGlobalRef(env, c);
+    (*env)->DeleteLocalRef(env, c);
+    g_ask = (*env)->GetStaticMethodID(env, g_activity, "ask", "(II)V");
+    return g_ask != NULL;
+}
+
+// Runs on BloodView's render thread, which the host has already attached to the VM.
+void rreader_phone_ask(int32_t what, int32_t value) {
+    if (!g_vm || !g_ask) return;
+    JNIEnv *env = NULL;
+    if ((*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return;
+    (*env)->CallStaticVoidMethod(env, g_activity, g_ask, what, value);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}

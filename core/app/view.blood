@@ -55,7 +55,8 @@ priv fn press(l: Look, size: f32) -> ui.Style {
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let l = look_of(s.shelf.look)
     let back = v.style(ui.Style { bg: .Some(l.page), color: .Some(l.ink) })
-    v.row("root", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
+    let pad = ui.Insets { left: if s.screen is .Book && s.shows_side() { 0.0 } else { s.safe.left }, top: 0.0, right: s.safe.right, bottom: 0.0 }
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: back, pad }) { mut v =>
         if s.screen is .Shelf { draw_shelf(s, l, mut v) } else { draw_book(s, l, mut v) }
     }
     let none = ui.Mods {}
@@ -88,12 +89,17 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 priv fn draw_book(s: State, l: Look, mut v: ui.View<Msg>) {
     let f = s.frame()
     if s.peek && s.is_narrow() {
-        draw_side(s, l, s.w, mut v)
+        draw_side(s, l, mut v)
         return
     }
-    if f.side > 0.0 { draw_side(s, l, f.side, mut v) }
-    v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    if f.side > 0.0 { draw_side(s, l, mut v) }
+    v.col("main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: s.safe.top, right: 0.0, bottom: s.safe.bottom } }) { mut v =>
         draw_bar(s, l, f, mut v)
+        if s.touch {
+            draw_touch(s, l, f, mut v)
+            draw_foot(s, l, f, mut v)
+            return
+        }
         v.row("spread", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             edge("prev", "\u{2039}", .Turn(- 1), s.page > 0, f.margin, l, mut v)
             draw_page(s, l, f, s.page, mut v)
@@ -107,6 +113,25 @@ priv fn draw_book(s: State, l: Look, mut v: ui.View<Msg>) {
             if e.kind is .Wheel { dy, .. } { ui.Reply<Msg>.Send(.Wheel { dy, ns: e.time_ns }) } else { ui.Reply<Msg>.Pass }
         }
         draw_foot(s, l, f, mut v)
+    }
+}
+
+/// On a touch screen the whole page turns it: back from the left third, on from the rest.
+priv fn draw_touch(s: State, l: Look, f: Frame, mut v: ui.View<Msg>) {
+    v.stack("spread", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("pages", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: f.margin, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            draw_page(s, l, f, s.page, mut v)
+            if f.two {
+                v.spacer("gutter", .Fixed(f.gutter), .Fill)
+                draw_page(s, l, f, s.page + 1, mut v)
+            }
+        }
+        let clear = ui.Color.clear()
+        let glass = v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear) })
+        v.row("zones", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.button_box("prev", "", .Fixed((f.margin * 2.0 + f.column.width * if f.two { 2.0 } else { 1.0 }) * 0.33), .Fill, glass, .Turn(- 1))
+            v.button_box("next", "", .Fill, .Fill, glass, .Turn(1))
+        }
     }
 }
 
@@ -125,13 +150,13 @@ priv fn edge(key: str, mark: str, move msg: Msg, on: bool, width: f32, l: Look, 
 }
 
 priv fn draw_bar(s: State, l: Look, f: Frame, mut v: ui.View<Msg>) {
-    let b = v.style(press(l, 13.0))
-    v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR), align: .Center, gap: 2.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+    let b = v.style(if s.touch { ui.Style { pad: ui.Insets.xy(10.0, 13.0), ..press(l, 15.0) } } else { press(l, 13.0) })
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR), align: .Center, gap: 2.0, pad: ui.Insets.xy(if s.touch { 12.0 } else { 14.0 }, 0.0) }) { mut v =>
         v.button_styled("shelf", "Books", b, .ToShelf)
         v.button_styled("index", if f.side > 0.0 { "Hide index" } else { "Index" }, b, .ToggleIndex)
-        if s.trail.len() > 0 { v.button_styled("back", "Go back", b, .Back) }
+        if s.trail.len() > 0 { v.button_styled("back", if s.touch { "Back" } else { "Go back" }, b, .Back) }
         v.spacer("a", .Fill, .Fixed(1.0))
-        if f.side == 0.0 { v.button_styled("find", "Search", b, .ToSearch) }
+        if f.side == 0.0 && !s.touch { v.button_styled("find", "Search", b, .ToSearch) }
         v.button_styled("small", "A\u{2212}", b, .Smaller)
         v.button_styled("large", "A+", b, .Larger)
         v.button_styled("look", look_name(s.shelf.look), b, .NextLook)
@@ -242,22 +267,27 @@ priv fn draw_item(s: State, l: Look, line: rreader.page.Line, i: u64, mut v: ui.
 
 // The index, and search results in its place
 
-priv fn draw_side(s: State, l: Look, width: f32, mut v: ui.View<Msg>) {
+priv fn draw_side(s: State, l: Look, mut v: ui.View<Msg>) {
     let side = v.style(ui.Style { bg: .Some(l.side) })
-    v.col("side", ui.Box { w: .Fixed(width), h: .Fill, style: side }) { mut v =>
+    v.col("side", ui.Box { w: .Fixed(s.side_width()), h: .Fill, style: side, pad: ui.Insets { left: s.safe.left, top: s.safe.top, right: 0.0, bottom: 0.0 } }) { mut v =>
         let title = v.style(plain(l.ink, 18.0, rreader.page.FACE_TEXT))
         let author = v.style(plain(l.soft, 12.5, ui.FACE_REGULAR))
         v.col("name", ui.Box { w: .Fill, h: .Fixed(78.0), gap: 3.0, pad: ui.Insets { left: 20.0, top: 18.0, right: 16.0, bottom: 0.0 } }) { mut v =>
             v.text_box("title", s.book.title, .Fill, .Fixed(25.0), title)
             v.text_box("author", if s.book.author.is_empty() { s.book.format } else { s.book.author }, .Fill, .Fixed(18.0), author)
         }
-        v.col("find", ui.Box { w: .Fill, h: .Fixed(44.0), pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        v.col("find", ui.Box { w: .Fill, h: .Fixed(if s.touch { 54.0 } else { 44.0 }), pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
             let st = v.style(ui.Style { bg: .Some(l.page), color: .Some(l.ink), radius: 7.0, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(10.0, 0.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+            if s.touch {
+                // The system keyboard edits this one; see the Android app.
+                v.platform_field_with_hint("search", "Search this book", "Search this book", s.query, s.field, s.field_rev, false, ui.FieldSpec { h: .Fixed(44.0), style: st, font: .Some(ui.Font.sized(16.0, ui.FACE_REGULAR)) })
+                return
+            }
             v.field("search", "Search this book", s.query, ui.FieldSpec { h: .Fixed(32.0), style: st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }) { move t => Msg.Query(move t) }
         }
         if s.is_narrow() {
             let b = v.style(ui.Style { bg: .Some(l.side), ..press(l, 13.0) })
-            v.row("close", ui.Box { w: .Fill, h: .Fixed(36.0), pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.button_styled("c", "Back to the page", b, .ToggleIndex) }
+            v.row("close", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.button_styled("c", "Back to the page", b, .ToggleIndex) }
         }
         if s.query.is_empty() { draw_index(s, l, mut v) } else { draw_hits(s, l, mut v) }
     }
@@ -265,7 +295,7 @@ priv fn draw_side(s: State, l: Look, width: f32, mut v: ui.View<Msg>) {
 
 priv fn draw_index(s: State, l: Look, mut v: ui.View<Msg>) {
     let now = s.entry()
-    v.scroll("index", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 14.0 } }) { mut v =>
+    v.scroll("index", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 14.0 + s.safe.bottom } }) { mut v =>
         for i in 0..s.book.index.len() {
             let here = now is .Some(n) && n == i
             let deep = s.book.index[i].depth
@@ -275,12 +305,12 @@ priv fn draw_index(s: State, l: Look, mut v: ui.View<Msg>) {
                 hover_bg: .Some(l.line)
                 color: .Some(if here { l.accent } else if deep > 0 { l.soft } else { l.ink })
             })
-            let name = v.style(ui.Style { color: .Some(if here { l.accent } else if deep > 0 { l.soft } else { l.ink }), font: ui.Font.sized(13.5, if here { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }) })
+            let name = v.style(ui.Style { color: .Some(if here { l.accent } else if deep > 0 { l.soft } else { l.ink }), font: ui.Font.sized(if s.touch { 15.5 } else { 13.5 }, if here { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }) })
             let num = v.style(ui.Style { color: .Some(l.soft), font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right) })
             let block = s.book.index[i].block
-            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, gap: 8.0, style: st, pad: ui.Insets { left: 10.0 + deep.to_f32() * 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(s.row()), align: .Center, gap: 8.0, style: st, pad: ui.Insets { left: 10.0 + deep.to_f32() * 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
                 v.on_click(.Go { block, at: 0, end: 0 })
-                v.text_box("t", s.book.index[i].title, .Fill, .Fixed(19.0), name)
+                v.text_box("t", s.book.index[i].title, .Fill, .Fixed(if s.touch { 22.0 } else { 19.0 }), name)
                 v.text_box("p", "${s.pages.page_of(rreader.book.Place { block }) + 1}", .Fixed(34.0), .Hug, num)
             }
         }
@@ -294,7 +324,7 @@ priv fn draw_hits(s: State, l: Look, mut v: ui.View<Msg>) {
         let say = if n == 0 { if s.query.len() < 2 { "Type two letters or more" } else { "Not found in this book" } } else if n >= rreader.search.MOST { "First $n matches" } else if n == 1 { "1 match" } else { "$n matches" }
         v.text("n", say, soft)
     }
-    v.scroll("hits", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 14.0 } }) { mut v =>
+    v.scroll("hits", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 14.0 + s.safe.bottom } }) { mut v =>
         let num = v.style(ui.Style { color: .Some(l.soft), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
         let words = v.style(ui.Style { color: .Some(l.ink), font: ui.Font { line_height: 18.0, ..ui.Font.sized(13.0, ui.FACE_REGULAR) } })
         for i in 0..n {
@@ -315,9 +345,10 @@ priv fn draw_hits(s: State, l: Look, mut v: ui.View<Msg>) {
 // The shelf
 
 priv fn draw_shelf(s: State, l: Look, mut v: ui.View<Msg>) {
-    let wide = std.num.min(s.w - 48.0, 760.0)
+    let room = s.w - s.safe.left - s.safe.right
+    let wide = std.num.min(room - if s.touch { 32.0 } else { 48.0 }, 760.0)
     v.scroll("shelf", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.col("page", ui.Box { w: .Fill, pad: ui.Insets { left: (s.w - wide) / 2.0, top: 52.0, right: (s.w - wide) / 2.0, bottom: 60.0 } }) { mut v =>
+        v.col("page", ui.Box { w: .Fill, pad: ui.Insets { left: (room - wide) / 2.0, top: s.safe.top + if s.touch { 24.0 } else { 52.0 }, right: (room - wide) / 2.0, bottom: s.safe.bottom + 60.0 } }) { mut v =>
             let big = v.style(plain(l.ink, 34.0, rreader.page.FACE_TEXT))
             let head = v.style(plain(l.soft, 13.0, ui.FACE_MEDIUM))
             let b = v.style(press(l, 13.0))
@@ -335,9 +366,17 @@ priv fn draw_shelf(s: State, l: Look, mut v: ui.View<Msg>) {
                 v.spacer("s1", .Fill, .Fixed(34.0))
                 v.text("h1", "Continue reading", head)
                 v.spacer("s2", .Fill, .Fixed(8.0))
-                for i in 0..std.num.min(s.shelf.books.len(), 8) { shelf_row(s, l, i, mut v) }
+                for i in 0..std.num.min(s.shelf.books.len(), if s.touch { 60 } else { 8 }) { shelf_row(s, l, i, mut v) }
             }
             v.spacer("s3", .Fill, .Fixed(34.0))
+            if s.touch {
+                let pick = v.style(ui.Style { bg: .Some(l.accent), pressed_bg: .Some(ui.Color.over_srgb(l.accent, l.ink, 0.2)), color: .Some(l.page), radius: 10.0, pad: ui.Insets.xy(12.0, 16.0), font: ui.Font.aligned(16.0, ui.FACE_MEDIUM, .Center) })
+                v.button_box("pick", "Open a book", .Fill, .Fixed(52.0), pick, .Pick)
+                v.spacer("s5", .Fill, .Fixed(12.0))
+                let note = v.style(ui.Style { color: .Some(l.soft), font: ui.Font { line_height: 20.0, ..ui.Font.sized(13.5, ui.FACE_REGULAR) } })
+                v.text_box("note", "EPUB, MOBI, AZW3, PDF, Word (.docx), TXT and HTML. You can also open a book from another app and choose Rreader.", .Fill, .Hug, note)
+                return
+            }
             v.text("h2", "Open a book", head)
             v.spacer("s4", .Fill, .Fixed(8.0))
             draw_folder(s, l, mut v)

@@ -1,10 +1,10 @@
+/// The reader itself: decoders, page composer, search, and the screens. It opens no window.
 Package {
     name: "rreader"
-    version: "0.1.0"
-    entry: "rreader.main"
+    version: "0.2.0"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
-        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.doc", source: .Blood },
         Dep { name: "image", source: .Blood },
         Dep { name: "zip", source: .Blood },
         Dep { name: "epub", source: .Blood },

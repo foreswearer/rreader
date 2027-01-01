@@ -1,0 +1,263 @@
+/// Runs the shared reader inside an Android `BloodView`. Android calls the exported functions below
+/// on the view's own thread: open, then an event at a time, then close.
+namespace phone
+
+extern service Bridge {
+    fn register(vm: u64) -> i32 = "blood_android_register_view"
+    fn load(vm: u64) -> i32 = "rreader_phone_load"
+}
+
+/// Requests to MainActivity.ask.
+extern service Activity {
+    fn ask(what: i32, value: i32) = "rreader_phone_ask"
+}
+
+const ASK_FILE: i32 = 1
+/// The value is 1 when the page is dark.
+const ASK_BARS: i32 = 2
+
+/// Codes that MainActivity posts.
+const GOT_BOOK: i32 = 1
+const GOT_TROUBLE: i32 = 2
+
+pub struct Screen { state: rreader.app.State }
+
+impl ui.App<rreader.app.Msg> for Screen {
+    fn draw(s: Screen, mut v: ui.View<rreader.app.Msg>) { rreader.app.draw(s.state, mut v) }
+    fn on(mut s: Screen, msg: rreader.app.Msg, mut cmds: ui.Cmds<rreader.app.Msg>) { rreader.app.update(mut s.state, msg.clone(), mut cmds) }
+}
+
+pub struct Phone {
+    screen: Screen
+    surface: ui.android.Surface<rreader.app.Msg>
+    /// The search field, as the system keyboard edits it.
+    entry: ui.android.Editor
+    dir: str
+    fonts: bool = false
+    dark: Option<bool> = .None
+    /// Whether the swipe under way has turned its page.
+    swiped: bool = false
+    swipe: f32 = 0.0
+    /// Where the finger came down, from the left edge.
+    finger: f32 = 0.0
+}
+
+priv fn Phone.open(last: str) -> Phone needs { std.sys.Fs, std.sys.Env } {
+    let dir = rreader.shelf.home()
+    let first = !(std.sys.Fs.exists("$dir/shelf.json") ?? false)
+    let state = rreader.app.State.with_shelf(rreader.shelf.load(dir))
+    if first { state.shelf.size = 18 }
+    state.touch = true
+    state.w = 400.0
+    if !last.is_empty() { rreader.app.open_book(mut state, last) }
+    let entry = ui.android.Editor { keyboard: .Search, action: .Search }
+    Phone {
+        screen: Screen { state: move state }
+        surface: ui.android.Surface.new<rreader.app.Msg>(4096, .Light)
+        entry: move entry
+        dir: move dir
+    }
+}
+
+priv fn Phone.send(mut p: Phone, move msg: rreader.app.Msg) {
+    ui.dispatch(mut p.surface.inner.window, mut p.screen, msg)
+    p.surface.inner.window.invalidate()
+}
+
+priv fn Phone.event(mut p: Phone, handle: u64, ev: ui.engine.HostEvent, text: [u8]) -> u32
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.AndroidViewHost, Activity } {
+    if !p.fonts {
+        p.fonts = true
+        let _ = ui.android.font(handle, rreader.page.FACE_TEXT, "fonts/regular.ttf", 0, false)
+        let _ = ui.android.font(handle, rreader.page.FACE_ITALIC, "fonts/italic.ttf", 0, false)
+        let _ = ui.android.font(handle, rreader.page.FACE_BOLD, "fonts/bold.ttf", 0, false)
+    }
+    let on_page = p.screen.state.screen is .Book && !(p.screen.state.peek && p.screen.state.is_narrow())
+    let stop: u32 = 0
+    if ev.kind == ui.engine.EV_DOWN { p.finger = ev.a.to_f32() / 16.0 }
+    if ev.kind == ui.android.EV_EXTERNAL {
+        let say = std.text.from_utf8_lossy(text)
+        if ev.a == GOT_BOOK {
+            p.send(.Open(move say))
+        } else if ev.a == GOT_TROUBLE {
+            p.screen.state.trouble = move say
+            p.screen.state.screen = .Shelf
+            p.surface.inner.window.invalidate()
+        }
+    } else if ev.kind == ui.android.EV_EDGES {
+        if ui.android.Edges.decode(text) is .Some(e) { p.edges(e) }
+    } else if ev.kind == ui.engine.EV_SCROLL && on_page && !over_index(p) {
+        // One page for each swipe, however long it is or however far it coasts.
+        let phase = ev.mods & ui.engine.WHEEL_PHASE_MASK
+        if phase == ui.engine.WHEEL_PHASE_BEGAN << ui.engine.WHEEL_PHASE_SHIFT {
+            p.swiped = false
+            p.swipe = 0.0
+            ui.android.cancel(mut p.surface.inner.window)
+        }
+        p.swipe += ev.a.to_f32() / 16.0
+        if !p.swiped && std.f32.abs(p.swipe) > 28.0 {
+            p.swiped = true
+            p.send(.Turn(if p.swipe < 0.0 { 1 } else { - 1 }))
+        }
+        stop = ui.android.REQ_STOP_FLING
+    } else if p.entry.receive(rreader.app.search_id(), ev, text) {
+        let q = p.entry.value.clone()
+        if q != p.screen.state.query { p.send(.Query(move q)) } else { p.surface.inner.window.invalidate() }
+    } else {
+        ui.android.route(mut p.surface.inner.window, mut p.screen, ev)
+    }
+    p.work(handle)
+    p.match_entry()
+
+    let editing = p.entry_focused()
+    if ev.kind == ui.engine.EV_TICK {
+        p.surface.step(p.screen, handle)
+        let _ = p.surface.overlay(rreader.app.search_id())
+        p.surface.show(handle)
+    }
+    let asks = p.surface.view_requests(handle, if editing { 4096 } else { 0 }, false)
+    asks | stop | if p.screen.state.goes_back() { ui.android.REQ_BACK } else { 0 }
+}
+
+/// On a tablet the index stands beside the page and scrolls by itself. A swipe carries no position,
+/// so go by where the finger came down.
+priv fn over_index(p: Phone) -> bool {
+    !p.screen.state.is_narrow() && p.screen.state.shelf.index_open && p.finger < p.screen.state.side_width()
+}
+
+priv fn Phone.edges(mut p: Phone, e: ui.android.Edges) {
+    // The keyboard covers the page rather than squeezing it.
+    let bars = ui.android.Edges { ime: ui.android.Insets.zero(), ..e }.combined()
+    let safe = ui.Insets { left: bars.left, top: bars.top, right: bars.right, bottom: bars.bottom }
+    if safe == p.screen.state.safe { return }
+    p.screen.state.safe = safe
+    p.screen.state.stale = true
+    p.surface.inner.window.invalidate()
+}
+
+priv fn Phone.entry_focused(p: Phone) -> bool { p.surface.inner.window.focused() == rreader.app.search_id() }
+
+/// Keeps the keyboard's copy of the search words and the app's own the same.
+priv fn Phone.match_entry(mut p: Phone) {
+    if p.entry.value != p.screen.state.query {
+        let q = p.screen.state.query.clone()
+        let n = q.len()
+        p.entry.set(move q, n, n)
+    }
+    let l = rreader.app.look_of(p.screen.state.shelf.look)
+    p.entry.rgb = l.ink_rgb
+    p.screen.state.field = p.entry.selection
+    p.screen.state.field_rev = p.entry.revision
+}
+
+/// Does what the screens asked for, and lays the book out again when its pages are stale.
+priv fn Phone.work(mut p: Phone, handle: u64) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Activity } {
+    let size = p.surface.inner.window.vp()
+    if size.w > 0.0 && (size.w != p.screen.state.w || size.h != p.screen.state.h) {
+        p.screen.state.w = size.w
+        p.screen.state.h = size.h
+        p.screen.state.stale = true
+    }
+    let again = false
+    let todo = std.mem.replace(mut p.screen.state.todo, rreader.app.Todo.Nothing)
+    match move todo {
+        .Open { path } => {
+            rreader.app.drop_pictures(mut p.screen.state, handle)
+            rreader.app.open_book(mut p.screen.state, path)
+            again = true
+        }
+        .Delete { path } => {
+            // Only ever the app's own copy.
+            if path.starts_with("${p.dir}/books/") { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("rreader: $path could not be removed") } }
+            again = true
+        }
+        .Pick => Activity.ask(ASK_FILE, 0)
+        .List { .. } | .Nothing => {}
+    }
+    let dark = rreader.app.look_of(p.screen.state.shelf.look).dark
+    if !(p.dark is .Some(d) && d == dark) {
+        p.dark = .Some(dark)
+        Activity.ask(ASK_BARS, if dark { 1 } else { 0 })
+    }
+    if p.screen.state.repaint {
+        p.screen.state.repaint = false
+        rreader.app.drop_pictures(mut p.screen.state, handle)
+        again = true
+    }
+    if p.screen.state.screen is .Book && size.w > 0.0 {
+        if p.screen.state.stale {
+            rreader.app.layout(mut p.screen.state, handle)
+            again = true
+        }
+        if rreader.app.load_pictures(mut p.screen.state, handle, scale_of(handle)) { again = true }
+        if p.screen.state.moved || p.screen.state.reveal {
+            p.screen.state.reveal = false
+            let id = rreader.app.index_id()
+            if p.screen.state.index_scroll(p.surface.inner.window.scroll_of(id)) is .Some(y) {
+                let _ = p.surface.inner.window.set_host_scroll(id, y, .Settled, p.surface.inner.window.now_ns)
+                again = true
+            }
+        }
+    }
+    if p.screen.state.moved { rreader.app.remember(mut p.screen.state, p.dir) }
+    if again { p.surface.inner.window.invalidate() }
+}
+
+priv fn scale_of(handle: u64) -> f32 needs { ui.WindowHost } {
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.window_display(handle, mut slot) == 1 && slot[0].scale > 0.0 { slot[0].scale } else { 2.0 }
+}
+
+// What Android calls
+
+@export("JNI_OnLoad")
+pub fn on_load(vm: u64, _reserved: u64) -> i32 needs { Bridge } {
+    if Bridge.load(vm) == 0 { return - 1 }
+    Bridge.register(vm)
+}
+
+/// `snapshot` is the path of the book that was open when Android last stopped the app.
+@export("blood_android_open")
+pub fn open(snapshot: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        let p = Phone.open(std.text.from_utf8_lossy(snapshot))
+        match move std.hot.try_box_new(move p) {
+            .Ok(h) => h
+            .Err(_) => 0
+        }
+    }
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<Phone>(handle) }
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, _reduce_motion: bool, text: [u8]) -> u32 {
+    let taken = std.hot.try_box_take<Phone>(handle)
+    let .Some(p) = move taken else { return 0 }
+    let out: u32 = 0
+    provide { std.sys.Host, ui.WindowHost, ui.AndroidViewHost, Activity } {
+        out = p.event(handle, ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }, text)
+    }
+    let _ = std.hot.try_box_put(handle, move p)
+    out
+}
+
+@export("blood_android_snapshot")
+pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let taken = std.hot.try_box_take<Phone>(handle)
+    let .Some(p) = move taken else { return 0 }
+    let path = if p.screen.state.screen is .Book { p.screen.state.path.clone() } else { "" }
+    let _ = std.hot.try_box_put(handle, move p)
+    if out.len() >= path.len() { for i in 0..path.len() { out[i] = path.byte(i) } }
+    path.len()
+}
+
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    let taken = std.hot.try_box_take<Phone>(handle)
+    let .Some(p) = move taken else { return 0 }
+    let n = p.entry.write(p.surface, rreader.app.search_id(), mut out)
+    let _ = std.hot.try_box_put(handle, move p)
+    n
+}

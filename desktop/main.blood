@@ -1,0 +1,156 @@
+/// Rreader: a book reader with an index.
+///
+/// Usage: rreader [BOOK | FOLDER]
+///        rreader --text BOOK     prints the decoded book instead of opening a window
+namespace desktop
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.eprintln("usage: rreader [BOOK | FOLDER]\n       rreader --text BOOK\nReads EPUB, MOBI, AZW3, PDF, Word (.docx), TXT and HTML.")
+            return 0
+        }
+        if args.len() > 1 && args[0] == "--text" { return print_text(args[1]) }
+        window(if args.len() > 0 { args[0].clone() } else { "" })
+    }
+}
+
+/// Prints the index and the text, which is also how the decoders are checked.
+priv fn print_text(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let b = rreader.app.read_book(path)?
+        let out = std.bytes.Bytes.new()
+        out.push_str("${b.title}\n${b.author}\n${b.format}\n\n")
+        for e in b.index {
+            for _ in 0..e.depth { out.push_str("  ") }
+            out.push_str("${e.title} [${e.block}]\n")
+        }
+        for i in 0..b.blocks.len() { out.push_str("\n[$i ${b.blocks[i].kind} ${b.blocks[i].level}] ${b.blocks[i].text}") }
+        out.push_byte('\n')
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        rreader.book.Unreadable { why } => { std.sys.Stdio.eprintln(why); 1 }
+        std.sys.IoError { .. } => 2
+    }
+}
+
+priv fn window(first: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost } {
+    let dir = rreader.shelf.home()
+    let s = rreader.app.State.with_shelf(rreader.shelf.load(dir))
+    // Shows the phone's screens in a desktop window, to work on them without a phone.
+    s.touch = std.sys.Env.var("RREADER_TOUCH") is .Some(_)
+    let start = if s.shelf.folder.is_empty() { rreader.shelf.user_home() } else { s.shelf.folder.clone() }
+    if !first.is_empty() {
+        let st = (try std.sys.Fs.stat(first)).ok()
+        if st is .Some(x) && x.kind is .Dir {
+            start = (try std.sys.Fs.resolve(first)).ok() ?? first.clone()
+        } else {
+            rreader.app.open_book(mut s, first)
+        }
+    }
+    rreader.app.list_folder(mut s, start)
+
+    let r = ui.app.Runner.open<ui.app.Main, rreader.app.Msg>()
+    defer r.close()
+    let fonts = font_files(dir) catch { std.sys.IoError { .. } => [] }
+    if fonts.len() == 3 {
+        r.font(rreader.page.FACE_TEXT, fonts[0])
+        r.font(rreader.page.FACE_ITALIC, fonts[1])
+        r.font(rreader.page.FACE_BOLD, fonts[2])
+    }
+    let seen = false
+    while r.next(
+        mut s,
+        { s, mut sh =>
+            let spec = ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1180.0, h: 800.0 }, min: .Some(ui.Size { w: 420.0, h: 420.0 }) }
+                theme: if rreader.app.look_of(s.shelf.look).dark { .Dark } else { .Light }
+                capacity: 4096
+            }
+            let title = if s.screen is .Book { s.book.title.clone() } else { "Rreader" }
+            sh.window_with(ui.app.MAIN, title, spec)
+            sh.on_change { w => rreader.app.Msg.Resized { w: w.w, h: w.h } }
+        },
+        { _w, s, mut v => rreader.app.draw(s, mut v) },
+        { mut s, move m, mut cmds => rreader.app.update(mut s, move m, mut cmds) },
+    ) {
+        let info = r.window(ui.app.MAIN)
+        if info is .Some(x) {
+            seen = true
+            if x.w > 0.0 && (x.w != s.w || x.h != s.h) {
+                s.w = x.w
+                s.h = x.h
+                s.stale = true
+            }
+        } else if r.has_open_error(ui.app.MAIN) {
+            std.sys.Stdio.eprintln("rreader: no window could be opened on this display.")
+            return 2
+        }
+        let scale = if info is .Some(x) { x.scale } else { 1.0 }
+        let again = false
+        let todo = std.mem.replace(mut s.todo, rreader.app.Todo.Nothing)
+        match move todo {
+            .Open { path } => {
+                r.with_window(ui.app.MAIN) { mut sh => rreader.app.drop_pictures(mut s, sh.host_handle()) }
+                rreader.app.open_book(mut s, path)
+                again = true
+            }
+            .List { path } => {
+                rreader.app.list_folder(mut s, path)
+                again = true
+            }
+            .Delete { .. } | .Pick | .Nothing => {}
+        }
+        if s.repaint {
+            s.repaint = false
+            r.with_window(ui.app.MAIN) { mut sh => rreader.app.drop_pictures(mut s, sh.host_handle()) }
+        }
+        if s.screen is .Book && seen {
+            if s.stale {
+                r.with_window(ui.app.MAIN) { mut sh => rreader.app.layout(mut s, sh.host_handle()) }
+                again = true
+            }
+            let fresh = false
+            r.with_window(ui.app.MAIN) { mut sh => fresh = rreader.app.load_pictures(mut s, sh.host_handle(), scale) }
+            if fresh { again = true }
+        }
+        // Keep the current chapter in view, but only after a move: the index is free to roam.
+        if (s.moved || s.reveal) && s.screen is .Book {
+            s.reveal = false
+            if r.find_slot(ui.app.MAIN) is .Some(ix) {
+                let leased = r.take_slot(ix)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(ix, move lw)
+                    let id = rreader.app.index_id()
+                    if s.index_scroll(lw.session.scene.scroll_of(id)) is .Some(y) {
+                        let _ = lw.session.scene.set_host_scroll(id, y, .Settled, r.now_ns())
+                        again = true
+                    }
+                }
+            }
+        }
+        if s.moved { rreader.app.remember(mut s, dir) }
+        if again {
+            r.invalidate_all()
+            r.wake_now()
+        }
+    }
+    0
+}
+
+/// Writes the embedded fonts to disk, where the window system can load them, and names the files.
+priv fn font_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "$dir/fonts"
+    std.sys.Fs.make_dir_all(folder)?
+    let out: Vec<str> = []
+    for f in [("serif-regular-1.ttf", desktop.fonts.REGULAR), ("serif-italic-1.ttf", desktop.fonts.ITALIC), ("serif-bold-1.ttf", desktop.fonts.BOLD)] {
+        let path = "$folder/${f.0}"
+        let data = std.enc.base64_decode_vec(f.1, .Standard) ?? []
+        let there = (try std.sys.Fs.stat(path)).ok()
+        if !(there is .Some(s) && s.len == data.len()) { std.sys.Fs.write(path, data)? }
+        out.push(move path)
+    }
+    move out
+}

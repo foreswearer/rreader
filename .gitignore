@@ -2,3 +2,5 @@
 /rreader
 /rreader.exe
 *.profraw
+android/host/
+android/build/
