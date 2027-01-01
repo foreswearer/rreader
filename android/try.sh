@@ -45,5 +45,6 @@ adb shell input keyevent BACK; shot back-to-shelf; alive "Back"
 adb shell am force-stop $app; adb shell am start -W -n $app/.MainActivity; shot after-restart 5; alive "restarting"
 adb root > /dev/null; sleep 3
 adb shell "ls -laR /data/data/$app/files; cat /data/data/$app/files/shelf.json"; echo
+echo "--- what the app logged"; adb logcat -d -s rreader:V | tail -12; echo "--- refused"; adb logcat -d | grep "avc:.*rreader" | tail -5
 adb logcat -d | grep -iE "FATAL|rreader|libblood|DEBUG  " | grep -v " D " | tail -30
 echo "all steps ran"
