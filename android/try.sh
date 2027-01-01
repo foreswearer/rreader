@@ -7,7 +7,7 @@ shots=android/build/shots
 app=io.github.foreswearer.rreader
 mkdir -p "$shots"
 n=0
-shot() { sleep "${2:-2}"; adb exec-out screencap -p > "$shots/$(printf %02d $n)-$1.png"; n=$((n + 1)); }
+shot() { sleep "${2:-4}"; adb exec-out screencap -p > "$shots/$(printf %02d $n)-$1.png"; n=$((n + 1)); }
 finish() { adb logcat -d > "$shots/log.txt"; }
 trap finish EXIT
 alive() { adb shell pidof $app > /dev/null || { echo "FAILED: the app is not running after: $1"; exit 1; }; }
@@ -36,11 +36,11 @@ adb shell input swipe $((w * 80 / 100)) $((h / 2)) $((w * 20 / 100)) $((h / 2)) 
 adb shell input swipe $((w * 20 / 100)) $((h / 2)) $((w * 80 / 100)) $((h / 2)) 200; shot swiped-back
 at 24 8; shot index
 at 40 45; shot chapter-from-index; alive "the index"
-at 24 8; sleep 1; at 50 16; sleep 2; adb shell input text whale; shot search 4; alive "search"
+at 24 8; sleep 3; at 50 16; sleep 2; adb shell input text whale; shot search 4; alive "search"
 at 50 32; shot search-result 3
-at 92 8; sleep 1; at 92 8; shot night
-adb shell settings put system accelerometer_rotation 0; adb shell settings put system user_rotation 1; shot sideways 4
-adb shell settings put system user_rotation 0; sleep 3; alive "rotating"
+at 92 8; sleep 3; at 92 8; shot night
+adb shell settings put system accelerometer_rotation 0; adb shell settings put system user_rotation 1; shot sideways 7
+adb shell settings put system user_rotation 0; sleep 6; alive "rotating"
 adb shell input keyevent BACK; shot back-to-shelf; alive "Back"
 adb shell am force-stop $app; adb shell am start -W -n $app/.MainActivity; shot after-restart 5; alive "restarting"
 at 30 22; shot reopened 4; alive "reopening from the shelf"

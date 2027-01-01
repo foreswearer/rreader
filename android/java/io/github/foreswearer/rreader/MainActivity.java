@@ -8,7 +8,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
-import android.system.Os;
 import android.view.View;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -33,16 +32,14 @@ public final class MainActivity extends Activity {
     private static final long MOST_BYTES = 512L << 20;
 
     private static WeakReference<MainActivity> current = new WeakReference<>(null);
+    /** Where the Blood side keeps its files; read once, when its library loads. */
+    static String home = "";
     private BloodView view;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         current = new WeakReference<>(this);
-        try {
-            Os.setenv("RREADER_HOME", getFilesDir().getPath(), true);
-        } catch (android.system.ErrnoException e) {
-            throw new IllegalStateException(e);
-        }
+        home = getFilesDir().getPath();
         System.loadLibrary("phone");
         // Draw behind the status and gesture bars; the page keeps clear of them by itself.
         if (Build.VERSION.SDK_INT >= 30) {
