@@ -1,0 +1,66 @@
+/// Chooses a decoder by what a file holds, and by its name only when that settles nothing.
+namespace rreader.formats
+
+pub const EXTENSIONS: [str; 11] = ["epub", "mobi", "azw", "azw3", "prc", "pdf", "docx", "txt", "text", "md", "html"]
+
+/// Whether a file's name says it is a book this app reads.
+pub fn is_book_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low.starts_with(".") { return false }
+    for e in EXTENSIONS { if low.ends_with(".$e") { return true } }
+    false
+}
+
+/// Decodes `data`, the contents of the file called `name`.
+pub fn decode(data: [u8], name: str) -> rreader.book.Book fails { rreader.book.Unreadable } {
+    let low = std.text.ascii_lower_str(name)
+    let book = if data.len == 0 {
+        fail rreader.book.Unreadable { why: "This file is empty." }
+    } else if rreader.markup.starts(data, 0, "PK") {
+        if std.bytes.find(data, 0, std.num.min(data.len, 200), "application/epub+zip") < std.num.min(data.len, 200) || low.ends_with(".epub") { read_epub(data)? } else { read_docx(data)? }
+    } else if data.len > 68 && (rreader.markup.starts(data, 60, "BOOKMOBI") || rreader.markup.starts(data, 60, "TEXtREAd")) {
+        read_mobi(data)?
+    } else if std.bytes.find(data, 0, std.num.min(data.len, 1024), "%PDF-") < std.num.min(data.len, 1024) {
+        read_pdf(data)?
+    } else if low.ends_with(".html") || low.ends_with(".htm") || low.ends_with(".xhtml") {
+        read_html(data)
+    } else if rreader.markup.starts(data, 0, [0xD0, 0xCF, 0x11, 0xE0]) {
+        fail rreader.book.Unreadable { why: "This is an old Word .doc file. Save it as .docx and open that." }
+    } else {
+        for e in ["epub", "mobi", "azw", "azw3", "prc", "pdf", "docx"] {
+            if low.ends_with(".$e") { fail rreader.book.Unreadable { why: "${std.path.file_name(name) ?? name.clone()} is damaged, or is not really ${if e == "epub" || e.starts_with("azw") { "an" } else { "a" }} ${std.text.upper(e)} file." } }
+        }
+        if is_binary(data) { fail rreader.book.Unreadable { why: "${std.path.file_name(name) ?? name.clone()} is not a book this app can read." } }
+        read_text(data)
+    }
+    if book.blocks.is_empty() { fail rreader.book.Unreadable { why: "This file holds no text." } }
+    if book.title.is_empty() { book.title = stem(name) }
+    move book
+}
+
+/// Whether a file without a known format holds something other than text.
+priv fn is_binary(d: [u8]) -> bool {
+    if d.len >= 2 && (d[0] == 0xFF && d[1] == 0xFE || d[0] == 0xFE && d[1] == 0xFF) { return false }
+    let n = std.num.min(d.len, 8192)
+    let odd: u64 = 0
+    for i in 0..n { if d[i] < 32 && d[i] != '\n' && d[i] != '\r' && d[i] != '\t' && d[i] != 12 { odd += 1 } }
+    odd * 100 > n
+}
+
+priv fn read_html(data: [u8]) -> rreader.book.Book {
+    let b = rreader.book.Builder.new()
+    b.book.format = "HTML"
+    let notes = rreader.web.Notes {}
+    let src = to_utf8(data)
+    rreader.web.read(mut b, src, "page", rreader.css.Sheet {}, mut notes)
+    rreader.web.drop_missing(mut b)
+    b.finish()
+}
+
+/// A file's name without its folder and extension.
+pub fn stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    let dot: u64 = 0
+    for i in 1..name.len() { if name.byte(i) == '.' { dot = i } }
+    if dot > 0 { name[0..dot].clone() } else { move name }
+}

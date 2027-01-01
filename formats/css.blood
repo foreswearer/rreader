@@ -1,0 +1,124 @@
+/// The handful of CSS that changes how a book reads: italics, bold, centring, and hidden text.
+namespace rreader.css
+
+@derive(Copy, Eq, Show)
+pub struct Look {
+    /// Style flags switched on, and switched off.
+    pub on: u8 = 0
+    pub off: u8 = 0
+    pub center: bool = false
+    pub hidden: bool = false
+    /// Whether it asks for a visible space above.
+    pub gap: bool = false
+}
+
+pub fn Look.over(under: Look, top: Look) -> Look {
+    Look {
+        on: (under.on & ~top.off) | top.on
+        off: (under.off & ~top.on) | top.off
+        center: under.center || top.center
+        hidden: under.hidden || top.hidden
+        gap: under.gap || top.gap
+    }
+}
+
+/// Selectors `.name` and `tag` to what they change.
+pub struct Sheet {
+    pub rules: Map<str, Look> = Map.new()
+}
+
+/// Reads declarations such as `font-style: italic; text-align: center`.
+pub fn declarations(s: str) -> Look {
+    let out = Look {}
+    for d in s.split(";") {
+        let c = d.find(":") ?? 0
+        if c == 0 { continue }
+        let key = std.text.ascii_lower_str(d[0..c].trim())
+        let val = std.text.ascii_lower_str(d[c + 1..].trim())
+        match key {
+            "font-style" => {
+                if val.starts_with("italic") || val.starts_with("oblique") { out.on |= rreader.book.ITALIC }
+                if val.starts_with("normal") { out.off |= rreader.book.ITALIC }
+            }
+            "font-weight" => {
+                if val.starts_with("bold") || val.starts_with("6") || val.starts_with("7") || val.starts_with("8") || val.starts_with("9") {
+                    out.on |= rreader.book.BOLD
+                }
+                if val.starts_with("normal") || val.starts_with("4") { out.off |= rreader.book.BOLD }
+            }
+            "text-align" => { out.center = val.starts_with("center") }
+            "vertical-align" => { if val.starts_with("super") { out.on |= rreader.book.SUPER } }
+            "margin" | "margin-top" => { out.gap = is_gap(val.split(" ").get(0) ?? "") }
+            "display" => { out.hidden = val.starts_with("none") }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Adds the simple rules of a style sheet. Anything more than one class or one tag is ignored.
+pub fn Sheet.add(mut sheet: Sheet, css: str) {
+    let src = strip_comments(css)
+    let at: u64 = 0
+    loop {
+        let open = src.find_from("{", at) ?? src.len()
+        if open >= src.len() { break }
+        let close = src.find_from("}", open) ?? src.len()
+        let head = src[at..open].clone()
+        at = std.num.min(close + 1, src.len())
+        // An @media block holds rules of its own: step inside it.
+        if head.contains("@") {
+            if head.contains("@media") { at = open + 1 }
+            continue
+        }
+        let look = declarations(src[open + 1..close])
+        if look.is_plain() { continue }
+        for part in head.split(",") {
+            let sel = part.trim()
+            if sel.is_empty() || sel.contains(" ") || sel.contains(":") || sel.contains(">") || sel.contains("#") || sel.contains("[") { continue }
+            let dot = sel.find(".") ?? sel.len()
+            let key = if dot < sel.len() { sel[dot..].clone() } else { std.text.ascii_lower_str(sel) }
+            let prior = sheet.rules.lookup_str(key) ?? Look {}
+            sheet.rules.insert(move key, prior.over(look))
+        }
+    }
+}
+
+priv fn strip_comments(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let a = s.find_from("/*", at) ?? s.len()
+        out.push(s[at..a])
+        if a >= s.len() { break }
+        let b = s.find_from("*/", a) ?? s.len()
+        at = std.num.min(b + 2, s.len())
+    }
+    out
+}
+
+/// What a tag with these classes and inline style looks like.
+pub fn Sheet.look(sheet: Sheet, tag: str, classes: Option<str>, style: Option<str>) -> Look {
+    let out = sheet.rules.lookup_str(tag) ?? Look {}
+    if classes is .Some(list) {
+        for c in list.split(" ") {
+            if c.is_empty() { continue }
+            if sheet.rules.lookup_str(".$c") is .Some(l) { out = out.over(l) }
+        }
+    }
+    if style is .Some(s) { out = out.over(declarations(s)) }
+    out
+}
+
+priv fn Look.is_plain(l: Look) -> bool { l.on == 0 && l.off == 0 && !l.center && !l.hidden && !l.gap }
+
+/// A length of about half a line or more.
+priv fn is_gap(s: str) -> bool {
+    let n = s.len()
+    let digit: u8 = '0'
+    while n > 0 && !(s.byte(n - 1) >= digit && s.byte(n - 1) <= '9') { n -= 1 }
+    let v = std.num.parse_f64(s[0..n]) ?? 0.0
+    if s.ends_with("em") { return v >= 0.4 }
+    if s.ends_with("px") || s.ends_with("pt") { return v >= 5.0 }
+    false
+}

@@ -1,0 +1,81 @@
+/// What the app remembers between runs: settings, and where you were in each book.
+namespace rreader.shelf
+
+@derive(std.Json)
+pub struct Shelved {
+    pub path: str
+    pub title: str
+    pub author: str
+    pub format: str
+    pub block: u64
+    pub at: u64
+    /// How much has been read, from 0 to 100.
+    pub percent: u64
+}
+
+@derive(std.Json)
+pub struct Shelf {
+    pub books: Vec<Shelved> = []
+    pub size: u64 = 19
+    pub look: u64 = 0
+    pub index_open: bool = true
+    pub folder: str = ""
+}
+
+/// Where the app keeps its files. RREADER_HOME overrides it.
+pub fn home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("RREADER_HOME") is .Some(p) { return move p }
+    let user = user_home()
+    if std.os.target() is .MacOs { return "$user/Library/Application Support/Rreader" }
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("APPDATA") is .Some(p) { return "$p/Rreader" }
+        return "$user/Rreader"
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(p) { return "$p/rreader" }
+    "$user/.local/share/rreader"
+}
+
+pub fn user_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "."
+}
+
+pub fn load(dir: str) -> Shelf needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/shelf.json") ?? ""
+    std.json.decode<Shelf>(text) ?? Shelf {}
+}
+
+/// Saves all at once, so that a crash cannot leave half a file.
+pub fn save(dir: str, s: Shelf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic("$dir/shelf.json", std.json.encode(s))?
+}
+
+/// Puts `b` first, replacing what was remembered of the same file.
+pub fn Shelf.put(mut s: Shelf, move b: Shelved) {
+    let path = b.path.clone()
+    s.books.retain { x => x.path != path }
+    let rest = std.mem.replace(mut s.books, [])
+    s.books.push(move b)
+    s.books.append_move(move rest)
+    if s.books.len() > 60 { s.books.truncate(60) }
+}
+
+pub fn Shelf.recall(s: Shelf, path: str) -> rreader.book.Place {
+    for b in s.books { if b.path == path { return rreader.book.Place { block: b.block, at: b.at } } }
+    rreader.book.Place {}
+}
+
+/// Writes the embedded fonts to disk, where the window system can load them, and names the files.
+pub fn font_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "$dir/fonts"
+    std.sys.Fs.make_dir_all(folder)?
+    let out: Vec<str> = []
+    for f in [("serif-regular-1.ttf", rreader.fonts.REGULAR), ("serif-italic-1.ttf", rreader.fonts.ITALIC), ("serif-bold-1.ttf", rreader.fonts.BOLD)] {
+        let path = "$folder/${f.0}"
+        let data = std.enc.base64_decode_vec(f.1, .Standard) ?? []
+        let there = (try std.sys.Fs.stat(path)).ok()
+        if !(there is .Some(s) && s.len == data.len()) { std.sys.Fs.write(path, data)? }
+        out.push(move path)
+    }
+    move out
+}

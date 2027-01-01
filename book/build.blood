@@ -1,0 +1,191 @@
+/// Collects text as a decoder meets it and cuts it into blocks.
+namespace rreader.book
+
+pub struct Builder {
+    pub book: Book = Book {}
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv marks: Vec<Mark> = []
+    priv gap: bool = false
+    /// A lone capital set apart as a drop cap, waiting for the rest of its word.
+    priv cap: str = ""
+    pub kind: Kind = .Para
+    pub level: u8 = 0
+    /// Whether the next block starts after a gap.
+    pub space: bool = false
+    /// The style flags of the text that follows.
+    pub style: u8 = 0
+}
+
+pub fn Builder.new() -> Builder { Builder {} }
+
+/// The number the block being collected will get.
+pub fn Builder.here(b: Builder) -> u64 { b.book.blocks.len() }
+
+pub fn Builder.is_blank(b: Builder) -> bool { b.text.is_empty() }
+
+priv fn put(mut b: Builder, s: [u8]) {
+    let from = b.text.len()
+    b.text.push_bytes(s)
+    if b.style == 0 { return }
+    let n = b.marks.len()
+    if n > 0 && b.marks[n - 1].end == from && b.marks[n - 1].style == b.style {
+        b.marks[n - 1].end = b.text.len()
+    } else {
+        b.marks.push(Mark { start: from, end: b.text.len(), style: b.style })
+    }
+}
+
+/// Adds text as it is.
+pub fn Builder.add(mut b: Builder, s: [u8]) {
+    if s.len == 0 { return }
+    put(mut b, s)
+}
+
+/// Adds text, folding each run of blanks into one space the way HTML does.
+pub fn Builder.add_folded(mut b: Builder, s: [u8]) {
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            b.gap = true
+            i += 1
+            continue
+        }
+        let j = i
+        while j < s.len && s[j] != ' ' && s[j] != '\n' && s[j] != '\t' && s[j] != '\r' { j += 1 }
+        if b.gap && b.text.len() > 0 && b.text.view_of()[b.text.len() - 1] != '\n' { put(mut b, " ") }
+        b.gap = false
+        put(mut b, s[i..j])
+        i = j
+    }
+}
+
+/// A forced line break inside the block.
+pub fn Builder.line_break(mut b: Builder) {
+    b.gap = false
+    if b.text.len() > 0 { b.text.push_byte('\n') }
+}
+
+/// Ends the block, if it holds any text.
+pub fn Builder.flush(mut b: Builder) {
+    b.gap = false
+    let raw = std.text.from_utf8_lossy(b.text.view_of())
+    b.text.clear()
+    let marks = std.mem.replace(mut b.marks, [])
+    // A drop cap set in its own frame belongs to the next word.
+    if !b.cap.is_empty() {
+        let n = b.cap.len()
+        let joined = b.cap.clone()
+        joined.push(raw)
+        raw = move joined
+        for m in mut marks {
+            m.start += n
+            m.end += n
+        }
+        b.cap = ""
+    }
+    let from: u64 = 0
+    let to = raw.len()
+    while from < to && is_blank_byte(raw.byte(from)) { from += 1 }
+    loop {
+        if to > from && is_blank_byte(raw.byte(to - 1)) {
+            to -= 1
+        } else if to >= from + 3 && raw[from..to].ends_with("\u{2003}") {
+            to -= 3
+        } else {
+            break
+        }
+    }
+    if from == to { return }
+    let text = raw[from..to].clone()
+    if (b.kind is .Para | .Center | .Quote) && is_drop_cap(text) {
+        b.cap = move text
+        return
+    }
+    let kept: Vec<Mark> = []
+    for m in marks {
+        let s = std.num.max(m.start, from) - from
+        let e = std.num.min(m.end, to)
+        if e > from && e - from > s { kept.push(Mark { start: s, end: e - from, style: m.style }) }
+    }
+    b.book.blocks.push(Block { kind: b.kind, level: b.level, text: move text, marks: move kept, gap: b.space })
+    b.space = false
+}
+
+priv fn is_blank_byte(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// One capital letter, perhaps after an opening mark. `I`, `V` and `X` alone are numerals.
+priv fn is_drop_cap(s: str) -> bool {
+    if s.len() > 5 { return false }
+    let caps: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let u: u32 = d.c
+        if is_upper(u) {
+            caps += 1
+            if i + d.len < s.len() { return false }
+            if s.len() == 1 && (u == 'I' || u == 'V' || u == 'X') { return false }
+        } else if !(u == 0xBF || u == 0xA1 || u == 0x2014 || u == 0x201C || u == 0xAB || u == '"') {
+            return false
+        }
+        i += d.len
+    }
+    caps == 1
+}
+
+pub fn is_upper(u: u32) -> bool {
+    (u >= 'A' && u <= 'Z') || (u >= 0xC0 && u <= 0xDE && u != 0xD7)
+}
+
+/// Adds a picture of its own, after whatever text came before it.
+pub fn Builder.picture(mut b: Builder, move bytes: Vec<u8>) {
+    b.flush()
+    if bytes.len() == 0 { return }
+    b.book.pictures.push(move bytes)
+    b.book.blocks.push(Block { kind: .Picture, picture: b.book.pictures.len() - 1 })
+}
+
+pub fn Builder.rule(mut b: Builder) {
+    b.flush()
+    let n = b.book.blocks.len()
+    if n > 0 && b.book.blocks[n - 1].kind is .Rule { return }
+    b.book.blocks.push(Block { kind: .Rule })
+}
+
+pub fn Builder.finish(move b: Builder) -> Book {
+    b.flush()
+    if !b.cap.is_empty() {
+        let t = std.mem.replace(mut b.cap, "")
+        b.book.blocks.push(Block { kind: .Para, text: move t })
+    }
+    b.book.finish()
+    b.book
+}
+
+/// When the text so far ends in a hyphen that only split a word between lines, drops the hyphen so
+/// that `next` can follow on. Returns whether it did.
+pub fn Builder.join_hyphen(mut b: Builder, next: str) -> bool {
+    let n = b.text.len()
+    if n < 2 || next.is_empty() { return false }
+    let soft = n >= 2 && b.text.view_of()[n - 2] == 0xC2 && b.text.view_of()[n - 1] == 0xAD
+    let hard = b.text.view_of()[n - 1] == '-' && b.text.view_of()[n - 2] >= 'A'
+    let d = std.text.decode_char(next, 0)
+    let u: u32 = d.c
+    let low = (u >= 'a' && u <= 'z') || (u >= 0xDF && u <= 0xFF)
+    if !soft && !(hard && low) { return false }
+    let keep = if soft { n - 2 } else { n - 1 }
+    b.text.truncate(keep)
+    if b.marks.len() > 0 {
+        let last = b.marks.len() - 1
+        if b.marks[last].end > keep { b.marks[last].end = keep }
+    }
+    b.gap = false
+    true
+}
+
+/// Whether the text so far ends in an em dash, which takes no space after it.
+pub fn Builder.ends_with_dash(b: Builder) -> bool {
+    let n = b.text.len()
+    n >= 3 && b.text.view_range(n - 3, n).eq("—")
+}

@@ -1,0 +1,350 @@
+/// PDF books. A PDF stores placed glyphs, not paragraphs, so this rebuilds the paragraphs from
+/// where the lines sit: indents, short lines, gaps and type sizes.
+namespace rreader.formats
+
+pub fn read_pdf(d: [u8]) -> rreader.book.Book fails { rreader.book.Unreadable } {
+    let doc = pdf.parse_doc(d) catch { e => fail rreader.book.Unreadable { why: pdf_reason(e) } }
+    let pages = pdf.collect_pages(d, mut doc) catch { e => fail rreader.book.Unreadable { why: pdf_reason(e) } }
+    let all = PdfPages.new()
+    for i in 0..pages.len() { all.read_page(d, mut doc, pages[i], i) }
+    let info = pdf.read_info(d, mut doc) ?? pdf.Info {}
+    let lines = std.mem.replace(mut all.lines, [])
+    if lines.is_empty() {
+        fail rreader.book.Unreadable { why: "This PDF holds ${pages.len()} pages of pictures and no text. It needs text recognition (OCR) first." }
+    }
+    let b = rreader.book.Builder.new()
+    b.book.format = "PDF"
+    b.book.title = rreader.book.one_line(info.title ?? "")
+    b.book.author = rreader.book.one_line(info.author ?? "")
+    lift_drop_caps(mut lines)
+    let firsts = paragraphs(mut b, lines, pages.len())
+    b.flush()
+    find_verse(mut b.book)
+    let outline = pdf.read_outlines(d, mut doc, pages) ?? []
+    outline_index(mut b.book, outline, firsts)
+    let book = b.finish()
+    // With nothing to go by, the index is the pages themselves.
+    if book.index.len() <= 1 && pages.len() > 3 {
+        book.index.clear()
+        for i in 0..firsts.len() {
+            if firsts[i] < book.blocks.len() { book.index.push(rreader.book.Entry { title: "Page ${i + 1}", block: firsts[i] }) }
+        }
+    }
+    move book
+}
+
+priv fn pdf_reason(e: pdf.Error) -> str {
+    match e {
+        .Unsupported { what } => if what.contains("ncrypt") { "This PDF is encrypted, so its text cannot be read." } else { "This PDF uses a feature this app does not read: $what." }
+        _ => "This PDF is damaged: ${pdf.format_pdf_error(e)}."
+    }
+}
+
+/// Some programs draw a drop cap after the text beside it. Puts each one before that text.
+priv fn lift_drop_caps(mut lines: Vec<PdfLine>) {
+    for i in 1..lines.len() {
+        let t = lines[i].text.trim()
+        if t.len() > 2 || !rreader.book.is_upper(first_char(t)) { continue }
+        let p = lines[i].page
+        let y = lines[i].y
+        let size = lines[i].size
+        let x = lines[i].x0
+        let at = i
+        let k = i
+        while k > 0 && lines[k - 1].page == p {
+            k -= 1
+            if lines[k].size * 1.9 < size && lines[k].x0 > x && lines[k].y >= y - size * 0.1 && lines[k].y < y + size * 0.72 { at = k }
+        }
+        while at < i {
+            lines.swap(at, i)
+            at += 1
+        }
+    }
+}
+
+/// What a page of plain text looks like in this book.
+@derive(Copy)
+priv struct Measure { size: f64, leading: f64 }
+
+/// The value that turns up most, weighed by `weight`, among values rounded to `step`.
+priv fn commonest(lines: Vec<PdfLine>, step: f64, of: u64 -> Option<(f64, u64)>) -> f64 {
+    let seen: Map<i64, u64> = Map.new()
+    let best: i64 = 0
+    let most: u64 = 0
+    for i in 0..lines.len() {
+        if of(i) is .Some(v) {
+            let key = (v.0 / step + 0.5).to_i64()
+            let n = (seen.lookup(key) ?? 0) + v.1
+            seen.insert(key, n)
+            if n > most {
+                most = n
+                best = key
+            }
+        }
+    }
+    best.to_f64() * step
+}
+
+/// Cuts the lines into blocks. Returns the first block of each page.
+priv fn paragraphs(mut b: rreader.book.Builder, lines: Vec<PdfLine>, pages: u64) -> Vec<u64> {
+    let size = commonest(lines, 0.25) { i => .Some((lines[i].size, lines[i].text.len())) }
+    let leading = commonest(lines, 0.25) { i =>
+        if i == 0 || lines[i].page != lines[i - 1].page || std.f64.abs(lines[i].size - size) > 0.6 || lines[i].y >= lines[i - 1].y { Option<(f64, u64)>.None } else { .Some((lines[i - 1].y - lines[i].y, 1)) }
+    }
+    let m = Measure { size, leading: if leading < size { size * 1.2 } else { leading } }
+    let drop = furniture(lines, pages, m)
+    let firsts: Vec<u64> = Vec.filled(pages, std.u64.MAX)
+    // Each page's own text edges: odd and even pages are often offset.
+    let left: Vec<f64> = Vec.filled(pages, 1_000_000.0)
+    let right: Vec<f64> = Vec.filled(pages, 0.0)
+    for i in 0..lines.len() {
+        if drop[i] || std.f64.abs(lines[i].size - size) > size * 0.12 { continue }
+        let p = lines[i].page
+        if lines[i].x0 < left[p] { left[p] = lines[i].x0 }
+        if lines[i].x1 > right[p] { right[p] = lines[i].x1 }
+    }
+    // A title page or a short last page says little about its edges: borrow them from the nearest
+    // full page on the same side of the sheet.
+    let widest = 0.0
+    for p in 0..pages { if right[p] - left[p] > widest { widest = right[p] - left[p] } }
+    for p in 0..pages {
+        if right[p] - left[p] >= widest * 0.8 { continue }
+        let away: u64 = 2
+        while away < pages {
+            if p + away < pages && right[p + away] - left[p + away] >= widest * 0.8 {
+                left[p] = left[p + away]
+                break
+            }
+            if p >= away && right[p - away] - left[p - away] >= widest * 0.8 {
+                left[p] = left[p - away]
+                break
+            }
+            away += 2
+        }
+        right[p] = left[p] + widest
+    }
+
+    let prev: Option<u64> = .None
+    // A drop cap shifts the lines beside it.
+    let cap_page = std.u64.MAX
+    let cap_y = 0.0
+    let after_cap = false
+    for i in 0..lines.len() {
+        if drop[i] { continue }
+        let l = lines[i].page
+        let text = rreader.book.one_line(lines[i].text)
+        if lines[i].size > size * 1.9 && text.len() <= 2 && rreader.book.is_upper(first_char(text)) {
+            b.flush()
+            b.kind = .Para
+            b.level = 0
+            if firsts[l] == std.u64.MAX { firsts[l] = b.here() }
+            b.style = 0
+            b.add(text)
+            b.flush()
+            cap_page = l
+            cap_y = lines[i].y
+            after_cap = true
+            prev = .None
+            continue
+        }
+        let beside = cap_page == l && lines[i].y > cap_y - size * 0.5
+        let heading = lines[i].size > size * 1.17 && lines[i].text.len() < 160
+        let pad = lines[i].x0 - left[l]
+        let slack = right[l] - lines[i].x1
+        let centered = !beside && pad > size * 2.5 && std.f64.abs(pad - slack) < size * 1.6
+        let starts = true
+        if prev is .Some(k) {
+            let same = std.f64.abs(lines[k].size - lines[i].size) < size * 0.1
+            let turned = lines[k].page != l
+            let gap = if turned { leading } else { lines[k].y - lines[i].y }
+            let before = lines[k].x0 - left[lines[k].page]
+            let room = right[lines[k].page] - lines[k].x1
+            let n = lines[i].text.len()
+            let first = lines[i].text.find(" ") ?? n
+            let word = (lines[i].x1 - lines[i].x0) * (first + 1).to_f64() / std.num.max(n, 1).to_f64()
+            if heading && same && b.kind is .Heading {
+                starts = gap > lines[i].size * 1.9
+            } else if heading || b.kind is .Heading || !same {
+                starts = true
+            } else if gap > m.leading * 1.45 || (gap < 0.0 - size && !turned) {
+                starts = true
+            } else if beside {
+                starts = false
+            } else if b.kind is .Center || centered {
+                starts = true
+            } else {
+                // An indent, or a line that broke although the next word had room.
+                let indented = pad > size * 0.7 && pad - before > size * 0.5
+                let aside = pad > size * 4.0 && std.f64.abs(pad - before) > size * 0.5
+                let speech = text.starts_with("—") && room > size * 0.4 && ends_sentence(lines[k].text)
+                starts = indented || aside || speech || room > word + size * 0.4
+            }
+        }
+        if after_cap { starts = false }
+        after_cap = false
+        if starts { b.flush() }
+        if b.is_blank() {
+            b.kind = if heading { rreader.book.Kind.Heading } else if centered { rreader.book.Kind.Center } else { rreader.book.Kind.Para }
+            b.level = if !heading { 0 } else if lines[i].size > size * 1.45 { 1 } else { 2 }
+            if prev is .Some(k) { b.space = !heading && lines[k].page == l && lines[k].y - lines[i].y > m.leading * 1.45 }
+        }
+        if firsts[l] == std.u64.MAX { firsts[l] = b.here() }
+        add_line(mut b, lines[i], starts)
+        prev = .Some(i)
+    }
+    // A page without text of its own opens where the next one does.
+    b.flush()
+    let next = b.here()
+    let p = pages
+    while p > 0 {
+        p -= 1
+        if firsts[p] == std.u64.MAX { firsts[p] = next } else { next = firsts[p] }
+    }
+    move firsts
+}
+
+priv fn ends_sentence(s: str) -> bool {
+    let t = s.trim()
+    for e in [".", "?", "!", "—", "…", "”", "»", ":", ";"] { if t.ends_with(e) { return true } }
+    false
+}
+
+priv fn first_char(s: str) -> u32 {
+    if s.is_empty() { return 0 }
+    let d = std.text.decode_char(s, 0)
+    d.c
+}
+
+/// Adds a line's text with its styles, joining a word split over two lines.
+priv fn add_line(mut b: rreader.book.Builder, l: PdfLine, starts: bool) {
+    if !starts && !b.ends_with_dash() && !b.join_hyphen(l.text) { b.add_folded(" ") }
+    let heading = b.kind is .Heading
+    let at: u64 = 0
+    for m in l.marks {
+        if m.start > at {
+            b.style = 0
+            b.add_folded(l.text[at..m.start])
+        }
+        b.style = if heading { m.style & rreader.book.ITALIC } else { m.style }
+        b.add_folded(l.text[std.num.max(m.start, at)..std.num.min(m.end, l.text.len())])
+        at = std.num.max(m.end, at)
+    }
+    b.style = 0
+    if at < l.text.len() { b.add_folded(l.text[at..]) }
+}
+
+/// Marks running heads, page numbers and footers, which belong to the page and not to the text.
+priv fn furniture(lines: Vec<PdfLine>, pages: u64, m: Measure) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(lines.len(), false)
+    let top: Vec<f64> = Vec.filled(pages, 0.0 - 1_000_000.0)
+    let low: Vec<f64> = Vec.filled(pages, 1_000_000.0)
+    for l in lines {
+        if l.y > top[l.page] { top[l.page] = l.y }
+        if l.y < low[l.page] { low[l.page] = l.y }
+    }
+    // The nearest line below the top one, and above the bottom one.
+    let under: Vec<f64> = Vec.filled(pages, 0.0 - 1_000_000.0)
+    let over: Vec<f64> = Vec.filled(pages, 1_000_000.0)
+    for l in lines {
+        if l.y < top[l.page] - 2.0 && l.y > under[l.page] { under[l.page] = l.y }
+        if l.y > low[l.page] + 2.0 && l.y < over[l.page] { over[l.page] = l.y }
+    }
+    // How often each text, without its digits, sits at an edge, and how often a line sits at each height.
+    let texts: Map<str, u64> = Map.new()
+    let heights: Map<i64, u64> = Map.new()
+    for l in lines {
+        let edge = l.y >= top[l.page] - 2.0 || l.y <= low[l.page] + 2.0
+        if !edge { continue }
+        let key = digitless(l.text)
+        let n = texts.lookup_str(key) ?? 0
+        texts.insert(move key, n + 1)
+        let h = (l.y / 3.0).to_i64()
+        let k = heights.lookup(h) ?? 0
+        heights.insert(h, k + 1)
+    }
+    for i in 0..lines.len() {
+        let p = lines[i].page
+        let is_top = lines[i].y >= top[p] - 2.0
+        let is_low = lines[i].y <= low[p] + 2.0
+        if !(is_top || is_low) || lines[i].size > m.size * 1.3 { continue }
+        let gap = if is_top { lines[i].y - under[p] } else { over[p] - lines[i].y }
+        let apart = gap > m.leading * 1.3
+        let key = digitless(lines[i].text)
+        let h = (lines[i].y / 3.0).to_i64()
+        let level = (heights.lookup(h) ?? 0) + (heights.lookup(h - 1) ?? 0) + (heights.lookup(h + 1) ?? 0)
+        let folio = key.len() <= 2 || is_folio(lines[i].text.trim())
+        let again = (texts.lookup_str(key) ?? 0) >= 3
+        if folio && (apart || again) { out[i] = true }
+        if again && pages >= 4 && (apart || lines[i].text.len() < 60) { out[i] = true }
+        if apart && pages >= 6 && level * 3 >= pages && lines[i].text.len() < 90 && lines[i].size < m.size * 1.02 { out[i] = true }
+    }
+    move out
+}
+
+priv fn digitless(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9') && c != ' ' { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A page number in lower-case Roman numerals.
+priv fn is_folio(s: str) -> bool {
+    if s.is_empty() || s.len() > 7 { return false }
+    for i in 0..s.len() {
+        match s.byte(i) {
+            'i' | 'v' | 'x' | 'l' | 'c' => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Four or more short paragraphs of one line each, none of them speech, are a poem.
+priv fn find_verse(mut book: rreader.book.Book) {
+    let i: u64 = 0
+    let n = book.blocks.len()
+    while i < n {
+        let j = i
+        while j < n && is_verse_line(book.blocks[j]) { j += 1 }
+        if j - i >= 4 { for k in i..j { book.blocks[k].kind = .Verse } }
+        i = std.num.max(j, i + 1)
+    }
+}
+
+priv fn is_verse_line(b: rreader.book.Block) -> bool {
+    b.kind is .Para && b.text.len() < 62 && !b.text.starts_with("—") && !b.text.starts_with("–") && !b.text.starts_with("-") && !b.text.starts_with("“") && !b.text.ends_with(".")
+}
+
+/// Places the PDF's bookmarks. One that gives no page is looked up by its words.
+priv fn outline_index(mut book: rreader.book.Book, outline: Vec<pdf.OutlineItem>, firsts: Vec<u64>) {
+    let least = std.u64.MAX
+    for o in outline { if o.depth < least { least = o.depth } }
+    let from: u64 = 0
+    for o in outline {
+        let key = title_key(o.title)
+        let start = from
+        let end = book.blocks.len()
+        if o.page is .Some(p) && p < firsts.len() {
+            start = firsts[p]
+            end = if p + 1 < firsts.len() { firsts[p + 1] + 1 } else { end }
+        }
+        let hit = std.u64.MAX
+        let weak = std.u64.MAX
+        for i in start..std.num.min(end, book.blocks.len()) {
+            if book.blocks[i].text.len() > 400 || title_key(book.blocks[i].text) != key { continue }
+            if book.blocks[i].kind is .Heading {
+                hit = i
+                break
+            }
+            weak = i
+        }
+        if hit == std.u64.MAX { hit = weak }
+        if hit == std.u64.MAX && o.page is .Some(_) { hit = start }
+        if hit == std.u64.MAX { continue }
+        from = hit
+        book.index.push(rreader.book.Entry { title: rreader.book.one_line(o.title), depth: std.num.min(o.depth - least, 6).to_u8(), block: hit })
+    }
+}

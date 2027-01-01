@@ -1,0 +1,285 @@
+/// Rreader: a book reader with an index.
+///
+/// Usage: rreader [BOOK | FOLDER]
+///        rreader --text BOOK     prints the decoded book instead of opening a window
+namespace rreader
+
+priv fn read_book(path: str) -> rreader.book.Book needs { std.sys.Fs } fails { rreader.book.Unreadable } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail rreader.book.Unreadable { why: "$path cannot be opened. It may have been moved, or you may not have permission to read it." }
+    }
+    rreader.formats.decode(data, path)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.eprintln("usage: rreader [BOOK | FOLDER]\n       rreader --text BOOK\nReads EPUB, MOBI, AZW3, PDF, Word (.docx), TXT and HTML.")
+            return 0
+        }
+        if args.len() > 1 && args[0] == "--text" { return print_text(args[1]) }
+        window(if args.len() > 0 { args[0].clone() } else { "" })
+    }
+}
+
+/// Prints the index and the text, which is also how the decoders are checked.
+priv fn print_text(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let b = read_book(path)?
+        let out = std.bytes.Bytes.new()
+        out.push_str("${b.title}\n${b.author}\n${b.format}\n\n")
+        for e in b.index {
+            for _ in 0..e.depth { out.push_str("  ") }
+            out.push_str("${e.title} [${e.block}]\n")
+        }
+        for i in 0..b.blocks.len() { out.push_str("\n[$i ${b.blocks[i].kind} ${b.blocks[i].level}] ${b.blocks[i].text}") }
+        out.push_byte('\n')
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        rreader.book.Unreadable { why } => { std.sys.Stdio.eprintln(why); 1 }
+        std.sys.IoError { .. } => 2
+    }
+}
+
+priv fn list_folder(mut s: rreader.app.State, path: str) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => {
+            s.trouble = "$path cannot be opened."
+            return
+        }
+    }
+    s.folder = path.clone()
+    s.found = []
+    for e in all {
+        if e.hidden || e.name.starts_with(".") { continue }
+        let folder = e.kind is .Dir
+        if e.kind is .Symlink && (try std.sys.Fs.stat(std.path.join(path, e.name))).ok() is .Some(st) { folder = st.kind is .Dir }
+        if folder || rreader.formats.is_book_name(e.name) { s.found.push(rreader.app.Found { name: e.name.clone(), folder }) }
+    }
+    // Books first, then folders, each by name.
+    s.found.sort_by { a, b =>
+        if a.folder != b.folder {
+            if a.folder { Ordering.Greater } else { Ordering.Less }
+        } else {
+            std.text.lower(a.name).cmp(std.text.lower(b.name))
+        }
+    }
+}
+
+priv fn open_book(mut s: rreader.app.State, path: str) needs { std.sys.Fs } {
+    let full = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    s.book = read_book(full) catch {
+        rreader.book.Unreadable { why } => {
+            s.trouble = move why
+            s.screen = .Shelf
+            return
+        }
+    }
+    s.trouble = ""
+    s.place = s.shelf.recall(full)
+    if s.place.block >= s.book.blocks.len() { s.place = rreader.book.Place {} }
+    s.path = move full
+    s.screen = .Book
+    s.trail = []
+    s.query = ""
+    s.hits = []
+    s.lit = .None
+    s.stale = true
+    s.moved = true
+}
+
+/// Brings the shelf up to date and saves it.
+priv fn remember(mut s: rreader.app.State, dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.screen is .Book {
+        let percent = (s.progress() * 100.0 + 0.5).to_u64()
+        s.shelf.put(rreader.shelf.Shelved { path: s.path.clone(), title: s.book.title.clone(), author: s.book.author.clone(), format: s.book.format.clone(), block: s.place.block, at: s.place.at, percent })
+    }
+    s.shelf.folder = s.folder.clone()
+    // Reading goes on even if the disk is full.
+    rreader.shelf.save(dir, s.shelf) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("rreader: your place could not be saved to $path") }
+    s.moved = false
+}
+
+priv fn picture_size(b: rreader.book.Book, i: u64) -> (f32, f32) {
+    if i >= b.pictures.len() { return (0.0, 0.0) }
+    match image.probe(b.pictures[i], image.Caps.default()) {
+        .Some(h) => (h.w.to_f32() * 0.75, h.h.to_f32() * 0.75)
+        .None => (0.0, 0.0)
+    }
+}
+
+/// Ornaments and other black-on-white drawings take the colour of the text, with the white left
+/// out, so that they sit on any page colour. Other pictures stay as they are.
+priv fn tinted(pic: image.Image, ink: u32) -> image.Image {
+    let n = pic.pixels.len() / 4
+    let white: u64 = 0
+    for i in 0..n {
+        let r = pic.pixels[i * 4].to_i64()
+        let g = pic.pixels[i * 4 + 1].to_i64()
+        let b = pic.pixels[i * 4 + 2].to_i64()
+        if r - g > 14 || g - r > 14 || g - b > 14 || b - g > 14 { return pic.clone() }
+        if r > 225 { white += 1 }
+    }
+    if white * 2 < n && !(n < 40_000) { return pic.clone() }
+    let out = pic.clone()
+    let r = (ink >> 16).to_u8()
+    let g = (ink >> 8).to_u8()
+    let b = ink.to_u8()
+    for i in 0..n {
+        let dark = 255 - pic.pixels[i * 4 + 1].to_u32()
+        let a = dark * pic.pixels[i * 4 + 3].to_u32() / 255
+        out.pixels[i * 4] = r
+        out.pixels[i * 4 + 1] = g
+        out.pixels[i * 4 + 2] = b
+        out.pixels[i * 4 + 3] = a.to_u8()
+    }
+    move out
+}
+
+/// Decodes and uploads the pictures on show. Returns whether any is new.
+priv fn load_pictures(mut s: rreader.app.State, mut sh: ui.Window, scale: f32) -> bool needs { ui.WindowHost } {
+    let fresh = false
+    for p in s.page..(s.page + s.step()) {
+        let (a, z) = s.pages.lines_of(p)
+        for i in a..z {
+            let line = s.pages.lines[i]
+            if !(line.kind is .Picture) { continue }
+            let n = s.book.blocks[line.block].picture
+            if s.shown.contains(n) { continue }
+            let id = ui.ImageId.none()
+            let full = (try image.decode(s.book.pictures[n], image.Caps.default())).ok()
+            if full is .Some(pic) {
+                let pic = tinted(pic, rreader.app.look_of(s.shelf.look).ink_rgb)
+                // Shrinking here looks better than leaving it to the graphics card.
+                let w = std.num.max((line.pw * scale).to_u32(), 1)
+                let h = std.num.max((line.ph * scale).to_u32(), 1)
+                let small = if w < pic.w { (try image.resize(pic, w, h)).ok() } else { Option<image.Image>.None }
+                if small is .Some(x) {
+                    id = sh.upload_image(x.pixels, x.w.to_u64(), x.h.to_u64())
+                } else {
+                    id = sh.upload_image(pic.pixels, pic.w.to_u64(), pic.h.to_u64())
+                }
+            }
+            s.shown.insert(n, rreader.app.Shown { image: id })
+            fresh = true
+        }
+    }
+    fresh
+}
+
+priv fn drop_pictures(mut s: rreader.app.State, mut sh: ui.Window) needs { ui.WindowHost } {
+    for x in s.shown.values_view() { if !x.image.is_none() { sh.release_image(x.image) } }
+    s.shown.clear()
+}
+
+priv fn layout(mut s: rreader.app.State, mut sh: ui.Window) needs { ui.WindowHost } {
+    let sizes: Vec<(f32, f32)> = []
+    for i in 0..s.book.pictures.len() { sizes.push(picture_size(s.book, i)) }
+    let text = sh.host_text()
+    s.pages = rreader.page.compose(s.book, s.frame().column, sizes, .Some(text))
+    s.settle()
+    drop_pictures(mut s, mut sh)
+}
+
+priv fn window(first: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost } {
+    let dir = rreader.shelf.home()
+    let s = rreader.app.State.with_shelf(rreader.shelf.load(dir))
+    let start = if s.shelf.folder.is_empty() { rreader.shelf.user_home() } else { s.shelf.folder.clone() }
+    if !first.is_empty() {
+        let st = (try std.sys.Fs.stat(first)).ok()
+        if st is .Some(x) && x.kind is .Dir {
+            start = (try std.sys.Fs.resolve(first)).ok() ?? first.clone()
+        } else {
+            open_book(mut s, first)
+        }
+    }
+    list_folder(mut s, start)
+
+    let r = ui.app.Runner.open<ui.app.Main, rreader.app.Msg>()
+    defer r.close()
+    let fonts = rreader.shelf.font_files(dir) catch { std.sys.IoError { .. } => [] }
+    if fonts.len() == 3 {
+        r.font(rreader.page.FACE_TEXT, fonts[0])
+        r.font(rreader.page.FACE_ITALIC, fonts[1])
+        r.font(rreader.page.FACE_BOLD, fonts[2])
+    }
+    let seen = false
+    while r.next(
+        mut s,
+        { s, mut sh =>
+            let spec = ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1180.0, h: 800.0 }, min: .Some(ui.Size { w: 420.0, h: 420.0 }) }
+                theme: if rreader.app.look_of(s.shelf.look).dark { .Dark } else { .Light }
+                capacity: 4096
+            }
+            let title = if s.screen is .Book { s.book.title.clone() } else { "Rreader" }
+            sh.window_with(ui.app.MAIN, title, spec)
+            sh.on_change { w => rreader.app.Msg.Resized { w: w.w, h: w.h } }
+        },
+        { _w, s, mut v => rreader.app.draw(s, mut v) },
+        { mut s, move m, mut cmds => rreader.app.update(mut s, move m, mut cmds) },
+    ) {
+        let info = r.window(ui.app.MAIN)
+        if info is .Some(x) {
+            seen = true
+            if x.w > 0.0 && (x.w != s.w || x.h != s.h) {
+                s.w = x.w
+                s.h = x.h
+                s.stale = true
+            }
+        } else if r.has_open_error(ui.app.MAIN) {
+            std.sys.Stdio.eprintln("rreader: no window could be opened on this display.")
+            return 2
+        }
+        let scale = if info is .Some(x) { x.scale } else { 1.0 }
+        let again = false
+        let todo = std.mem.replace(mut s.todo, rreader.app.Todo.Nothing)
+        match move todo {
+            .Open { path } => {
+                r.with_window(ui.app.MAIN) { mut sh => drop_pictures(mut s, mut sh) }
+                open_book(mut s, path)
+                again = true
+            }
+            .List { path } => {
+                list_folder(mut s, path)
+                again = true
+            }
+            .Nothing => {}
+        }
+        if s.repaint {
+            s.repaint = false
+            r.with_window(ui.app.MAIN) { mut sh => drop_pictures(mut s, mut sh) }
+        }
+        if s.screen is .Book && seen {
+            if s.stale {
+                r.with_window(ui.app.MAIN) { mut sh => layout(mut s, mut sh) }
+                again = true
+            }
+            let fresh = false
+            r.with_window(ui.app.MAIN) { mut sh => fresh = load_pictures(mut s, mut sh, scale) }
+            if fresh { again = true }
+        }
+        // Keep the current chapter in view, but only after a move: the index is free to roam.
+        if s.moved && s.screen is .Book {
+            if r.find_slot(ui.app.MAIN) is .Some(ix) {
+                let leased = r.take_slot(ix)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(ix, move lw)
+                    let id = rreader.app.index_id()
+                    if s.index_scroll(lw.session.scene.scroll_of(id)) is .Some(y) {
+                        let _ = lw.session.scene.set_host_scroll(id, y, .Settled, r.now_ns())
+                        again = true
+                    }
+                }
+            }
+        }
+        if s.moved { remember(mut s, dir) }
+        if again {
+            r.invalidate_all()
+            r.wake_now()
+        }
+    }
+    0
+}

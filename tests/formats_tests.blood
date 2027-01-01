@@ -1,0 +1,130 @@
+namespace rreader.formats
+
+priv fn bytes(b64: str) -> Vec<u8> { std.enc.base64_decode_vec(b64, .Standard) ?? [] }
+
+priv fn zip_of(files: [(str, str)]) -> Vec<u8> {
+    let z = zip.Archive.new()
+    for f in files { z.put(f.0, f.1, .Deflated) catch { _ => {} } }
+    z.to_bytes()
+}
+
+priv fn all_text(b: rreader.book.Book) -> str {
+    let out = ""
+    for x in b.blocks { out.push("${x.text}\n") }
+    out
+}
+
+test "a MOBI made by Calibre keeps its title, author, index and accents" {
+    let b = decode(bytes(rreader.fixtures.MOBI), "tiny.mobi")?
+    assert b.title == "Cuento pequeño"
+    assert b.author == "Ana Núñez"
+    assert b.index.len() == 2
+    assert b.index[1].title == "Capítulo dos"
+    assert b.blocks[b.index[1].block].text == "Capítulo dos"
+    assert all_text(b).contains("La señora abrió la puerta: «¿Quién es?»")
+}
+
+test "HUFF/CDIC compression gives the same book as PalmDOC" {
+    let a = decode(bytes(rreader.fixtures.MOBI), "a.mobi")?
+    let b = decode(bytes(rreader.fixtures.MOBI_HUFF), "b.mobi")?
+    assert all_text(a) == all_text(b)
+    assert b.index.len() == 2
+}
+
+test "a MOBI with DRM is refused with a reason" {
+    let d = bytes(rreader.fixtures.MOBI)
+    let head = be32(d, 78)
+    d[head + 13] = 2
+    let why = try { decode(d, "x.mobi")?.title } catch { rreader.book.Unreadable { why } => why }
+    assert why.contains("DRM")
+}
+
+test "a PDF from LaTeX: accents, hyphens, page numbers and bookmarks" {
+    let b = decode(bytes(rreader.fixtures.PDF_LATEX), "l.pdf")?
+    let t = all_text(b)
+    assert t.contains("El corazón de la fabricación eficaz difícilmente se describe en una sola línea")
+    assert t.contains("continúa durante un buen rato para provocar varios saltos de línea y guiones")
+    assert b.index.len() == 2
+    assert b.index[0].title == "El principio"
+    assert b.blocks[b.index[0].block].kind is .Heading
+    for x in b.blocks { assert x.text != "1" && x.text != "3" }
+}
+
+test "a Word file: headings, drop cap, footnote, verse and a table" {
+    let doc = """
+        <w:document><w:body>
+        <w:p><w:pPr><w:pStyle w:val="H"/></w:pPr><w:r><w:t>Uno</w:t></w:r></w:p>
+        <w:p><w:r><w:t>M</w:t></w:r></w:p>
+        <w:p><w:r><w:t>uchos </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>años</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="V"/></w:pPr><w:r><w:t>verso &amp; rima</w:t></w:r></w:p>
+        <w:tbl><w:tr><w:tc><w:p><w:r><w:t>8</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>33 veces</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        <w:p><w:pPr><w:pStyle w:val="H"/></w:pPr><w:r><w:t>Dos</w:t></w:r></w:p>
+        </w:body></w:document>
+        """
+    let styles = """
+        <w:styles><w:style w:styleId="B"><w:name w:val="heading 1"/></w:style>
+        <w:style w:styleId="H"><w:name w:val="Capítulo"/><w:basedOn w:val="B"/></w:style>
+        <w:style w:styleId="V"><w:name w:val="Poem"/></w:style></w:styles>
+        """
+    let notes = r#"<w:footnotes><w:footnote w:id="2"><w:p><w:r><w:t>La nota.</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+    let b = decode(zip_of([("word/document.xml", doc), ("word/styles.xml", styles), ("word/footnotes.xml", notes)]), "libro.docx")?
+    assert b.title == "libro"
+    assert b.index.len() == 2 && b.index[1].title == "Dos"
+    assert b.blocks[1].text == "Muchos años1"
+    assert b.blocks[1].marks.len() == 2
+    assert b.blocks[1].text[b.blocks[1].marks[0].start..b.blocks[1].marks[0].end] == "años"
+    assert b.blocks[2].kind is .Verse && b.blocks[2].text == "verso & rima"
+    assert b.blocks[3].text == "8\u{2003}33 veces"
+    assert b.blocks[5].kind is .Note && b.blocks[5].text == "1. La nota."
+}
+
+test "an EPUB: chapters, index and styles" {
+    let one = "<html><body><h1>Primero</h1><p>Hola <em>mundo</em> &amp; adiós.<p>Otro"
+    let two = "<html><body><h1 id='x'>Segundo</h1><blockquote>Cita</blockquote></body></html>"
+    let data = epub.encode(epub.Metadata { title: "Libro", creators: ["Ana"] }, [epub.Chapter.Input { title: "Primero", xhtml: std.bytes.of_str(one) }, epub.Chapter.Input { title: "Segundo", xhtml: std.bytes.of_str(two) }])?
+    let b = decode(data, "x.epub")?
+    assert b.title == "Libro" && b.author == "Ana"
+    assert b.index.len() == 2
+    assert b.blocks[b.index[1].block].text == "Segundo"
+    assert b.blocks[1].text == "Hola mundo & adiós."
+    assert b.blocks[1].marks[0].style == rreader.book.ITALIC
+    // The first paragraph was never closed, and the last was cut off.
+    assert b.blocks[2].text == "Otro"
+    assert b.blocks[4].kind is .Quote
+}
+
+test "plain text finds the chapters its contents list names" {
+    let t = "Mi libro\n\nÍndice\n\nEl pozo 3\n\nEl péndulo 9\n\nEl pozo\n\nEra de noche.\n\nEl péndulo\n\nOscilaba.\n"
+    let b = read_text(t)
+    assert b.index.len() == 2
+    assert b.index[0].title == "El pozo" && b.blocks[b.index[0].block + 1].text == "Era de noche."
+}
+
+test "Windows-1252 and UTF-16 text read as Spanish" {
+    let b = decode([0xBF, 'Q', 'u', 0xE9, '?', ' ', 0x93, 's', 0xED, 0x94], "a.txt")?
+    assert b.blocks[0].text == "¿Qué? “sí”"
+    let c = decode([0xFF, 0xFE, 0xF1, 0, 'u', 0], "b.txt")?
+    assert c.blocks[0].text == "ñu"
+}
+
+test "damaged and foreign files are refused, not shown as noise" {
+    for name in ["a.epub", "a.mobi", "a.pdf", "a.docx", "a.txt"] {
+        let junk: Vec<u8> = []
+        for i in 0..4000u64 { junk.push((i * 7919 % 251).to_u8()) }
+        let refused = try {
+            let _ = decode(junk, name)?
+            false
+        } catch { rreader.book.Unreadable { .. } => true }
+        assert refused
+    }
+}
+
+test "cutting a real file anywhere never traps" {
+    for whole in [bytes(rreader.fixtures.MOBI_HUFF), bytes(rreader.fixtures.PDF_LATEX)] {
+        for k in 1..40u64 {
+            let part = whole.view_of()[0..(whole.len() * k / 40)]
+            let n = try { decode(part, "cut")?.blocks.len() } catch { rreader.book.Unreadable { .. } => 0 }
+            assert n < 1000
+        }
+    }
+}

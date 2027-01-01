@@ -1,0 +1,70 @@
+/// Where a Spanish word may be broken at the end of a line.
+namespace rreader.hyphen
+
+/// Whether a book is in Spanish, judged by its commonest words.
+pub fn is_spanish(b: rreader.book.Book) -> bool {
+    let es: u64 = 0
+    let other: u64 = 0
+    for i in 0..std.num.min(b.blocks.len(), 400) {
+        for w in b.blocks[i].text.split(" ") {
+            match w {
+                "de" | "que" | "el" | "los" | "las" | "una" | "con" | "por" => { es += 1 }
+                "the" | "and" | "of" | "is" | "der" | "und" | "les" | "est" | "che" | "di" | "não" | "uma" | "os" => { other += 1 }
+                _ => {}
+            }
+        }
+    }
+    es > 20 && es > other * 4
+}
+
+priv fn lower(u: u32) -> u32 { if (u >= 'A' && u <= 'Z') || (u >= 0xC0 && u <= 0xDE) { u + 32 } else { u } }
+
+priv fn is_vowel(u: u32) -> bool {
+    match u {
+        'a' | 'e' | 'i' | 'o' | 'u' | 0xE1 | 0xE9 | 0xED | 0xF3 | 0xFA | 0xFC => true
+        _ => false
+    }
+}
+
+priv fn is_letter(u: u32) -> bool { (u >= 'a' && u <= 'z') || (u >= 0xE0 && u <= 0xFF && u != 0xF7) }
+
+/// Pairs that start a syllable together.
+priv fn stays(a: u32, b: u32) -> bool {
+    if b == 'r' { return a == 'p' || a == 'b' || a == 't' || a == 'd' || a == 'c' || a == 'g' || a == 'f' || a == 'r' }
+    if b == 'l' { return a == 'p' || a == 'b' || a == 'c' || a == 'g' || a == 'f' || a == 'l' }
+    a == 'c' && b == 'h'
+}
+
+/// Byte offsets in `w` where a hyphen may go, in order. Two letters stay before the first and
+/// three after the last.
+pub fn points(w: str, mut out: Vec<u64>) {
+    out.clear()
+    let ch: Vec<u32> = []
+    let at: Vec<u64> = []
+    let i: u64 = 0
+    while i < w.len() {
+        let d = std.text.decode_char(w, i)
+        let u: u32 = d.c
+        ch.push(lower(u))
+        at.push(i)
+        i += d.len
+    }
+    // The letters alone: marks may stand before and after them, but not among them.
+    let from: u64 = 0
+    while from < ch.len() && !is_letter(ch[from]) { from += 1 }
+    let to = from
+    while to < ch.len() && is_letter(ch[to]) { to += 1 }
+    for k in to..ch.len() { if is_letter(ch[k]) { return } }
+    if to - from < 5 { return }
+    let k = from
+    while k < to && !is_vowel(ch[k]) { k += 1 }
+    while k < to {
+        while k < to && is_vowel(ch[k]) { k += 1 }
+        let run = k
+        while k < to && !is_vowel(ch[k]) { k += 1 }
+        if k >= to { return }
+        let n = k - run
+        let cut = if n == 1 { run } else if stays(ch[k - 2], ch[k - 1]) { k - 2 } else { k - 1 }
+        if n > 0 && cut - from >= 2 && to - cut >= 3 { out.push(at[cut]) }
+    }
+}

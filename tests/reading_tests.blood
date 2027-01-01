@@ -1,0 +1,107 @@
+namespace rreader.reading
+
+priv fn sample() -> rreader.book.Book {
+    let b = rreader.book.Builder.new()
+    for c in 0..6u64 {
+        b.kind = .Heading
+        b.level = 1
+        b.add("Capítulo $c")
+        b.flush()
+        b.kind = .Para
+        b.level = 0
+        for p in 0..9u64 {
+            b.add_folded("El corazón delator, que por la noche latía con una extraordinaria intensidad en la habitación de los huéspedes, —dijo ")
+            b.style = rreader.book.ITALIC
+            b.add_folded("entonces")
+            b.style = 0
+            b.add_folded(",—no era el de la víctima $p sino el de las paredes.")
+            b.flush()
+        }
+    }
+    b.finish()
+}
+
+test "pages hold every word once, in order, inside the column" {
+    provide { ui.WindowHost } {
+        let b = sample()
+        let col = rreader.page.Column { width: 400.0, height: 500.0, size: 18.0 }
+        let p = rreader.page.compose(b, col, [], .None)
+        assert p.len() > 6
+        // Joined up, the items give back each block's letters.
+        for n in 0..b.blocks.len() {
+            let got = ""
+            for it in p.items { if it.block == n { got.push(b.blocks[n].text[it.a.to_u64()..it.b.to_u64()]) } }
+            assert got == b.blocks[n].text.replace(" ", "")
+        }
+        for n in 0..p.len() {
+            let (a, z) = p.lines_of(n)
+            assert z > a
+            let last = p.lines[z - 1]
+            assert last.y + last.h <= col.height + 1.0
+            assert !(last.kind is .Heading)
+        }
+    }
+}
+
+test "a place survives a change of type size" {
+    provide { ui.WindowHost } {
+        let b = sample()
+        let small = rreader.page.compose(b, rreader.page.Column { width: 500.0, height: 600.0, size: 14.0 }, [], .None)
+        let large = rreader.page.compose(b, rreader.page.Column { width: 500.0, height: 600.0, size: 26.0 }, [], .None)
+        for n in 0..small.len() {
+            let at = small.place(n)
+            let q = large.page_of(at)
+            assert !at.before(large.place(q))
+            assert q + 1 == large.len() || at.before(large.place(q + 1))
+        }
+        for e in b.index { assert large.place(large.page_of(rreader.book.Place { block: e.block })).block == e.block }
+    }
+}
+
+priv fn cut(w: str) -> str {
+    let at: Vec<u64> = []
+    rreader.hyphen.points(w, mut at)
+    let out = ""
+    let from: u64 = 0
+    for p in at {
+        out.push("${w[from..p]}-")
+        from = p
+    }
+    out.push(w[from..])
+    out
+}
+
+test "Spanish words break between syllables" {
+    assert cut("extraordinario") == "ex-traor-di-na-rio"
+    assert cut("corazón") == "co-ra-zón"
+    assert cut("habitación,") == "ha-bi-ta-ción,"
+    assert cut("¡construir!") == "¡cons-truir!"
+    assert cut("perro") == "pe-rro"
+    assert cut("amarillo") == "ama-ri-llo"
+    assert cut("tres") == "tres"
+    assert cut("XXIII.") == "XXIII."
+}
+
+test "search ignores case and accents and points at the text" {
+    let b = sample()
+    let hits = rreader.search.find(b, "CORAZON Delator")
+    assert hits.len() == 54
+    let h = hits[0].place
+    assert b.blocks[h.block].text[h.at..hits[0].end] == "corazón delator"
+    assert rreader.search.find(b, "x").is_empty()
+    assert rreader.search.find(b, "no está").is_empty()
+}
+
+test "the shelf comes back as it was saved" {
+    provide { std.sys.MemFs } {
+        let s = rreader.shelf.Shelf {}
+        s.put(rreader.shelf.Shelved { path: "/a", title: "Á", author: "", format: "PDF", block: 3, at: 7, percent: 12 })
+        s.put(rreader.shelf.Shelved { path: "/b", title: "B", author: "", format: "PDF", block: 0, at: 0, percent: 0 })
+        s.put(rreader.shelf.Shelved { path: "/a", title: "Á", author: "", format: "PDF", block: 9, at: 1, percent: 40 })
+        rreader.shelf.save("/home/r", s)?
+        let back = rreader.shelf.load("/home/r")
+        assert back.books.len() == 2 && back.books[0].path == "/a"
+        assert back.recall("/a") == rreader.book.Place { block: 9, at: 1 }
+        assert rreader.shelf.load("/nowhere").books.is_empty()
+    }
+}

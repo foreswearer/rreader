@@ -1,0 +1,298 @@
+/// What the window shows, and how each click and key changes it. Nothing here touches files or the
+/// window: work of that kind is left in `State.todo` for the main loop.
+namespace rreader.app
+
+@derive(Eq)
+pub enum Msg {
+    Open { path: str }
+    Folder { path: str }
+    ToShelf
+    Forget { path: str }
+    Turn { by: i64 }
+    Start
+    Finish
+    Go { block: u64, at: u64, end: u64 }
+    Back
+    ToggleIndex
+    Larger
+    Smaller
+    NextLook
+    Query { text: str }
+    ToSearch
+    Escape
+    Wheel { dy: f32, ns: u64 }
+    Resized { w: f32, h: f32 }
+    Seek { thousandths: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum Screen { Shelf, Book }
+
+pub enum Todo {
+    Nothing
+    Open { path: str }
+    List { path: str }
+}
+
+pub struct Found {
+    pub name: str
+    pub folder: bool
+}
+
+pub struct State {
+    pub screen: Screen = .Shelf
+    pub shelf: rreader.shelf.Shelf = rreader.shelf.Shelf {}
+    pub book: rreader.book.Book = rreader.book.Book {}
+    pub path: str = ""
+    pub pages: rreader.page.Pages = rreader.page.Pages {}
+    pub page: u64 = 0
+    /// Where the reader is. It stays put while a new type size moves the pages.
+    pub place: rreader.book.Place = rreader.book.Place {}
+    /// Where the last jump left from.
+    pub trail: Vec<rreader.book.Place> = []
+    pub query: str = ""
+    pub hits: Vec<rreader.search.Hit> = []
+    /// The match jumped to: its block and bytes.
+    pub lit: Option<(u64, u64, u64)> = .None
+    pub folder: str = ""
+    pub found: Vec<Found> = []
+    pub trouble: str = ""
+    pub w: f32 = 1180.0
+    pub h: f32 = 800.0
+    pub stale: bool = false
+    /// In a narrow window, whether the index covers the page.
+    pub peek: bool = false
+    /// Whether drawings need the new text colour.
+    pub repaint: bool = false
+    /// Whether there is something new to remember.
+    pub moved: bool = false
+    pub todo: Todo = .Nothing
+    pub shown: Map<u64, Shown> = Map.new()
+    priv wheel: f32 = 0.0
+    priv wheel_ns: u64 = 0
+}
+
+pub fn State.with_shelf(move shelf: rreader.shelf.Shelf) -> State { State { shelf: move shelf } }
+
+/// A picture ready to draw.
+@derive(Copy)
+pub struct Shown {
+    pub image: ui.ImageId
+}
+
+pub const SIDE: f32 = 300.0
+pub const BAR: f32 = 50.0
+pub const FOOT: f32 = 46.0
+pub const ROW: f32 = 32.0
+
+/// Where things sit in the window.
+@derive(Copy)
+pub struct Frame {
+    pub side: f32
+    pub two: bool
+    pub gutter: f32
+    pub margin: f32
+    pub column: rreader.page.Column
+}
+
+pub fn State.is_narrow(s: State) -> bool { s.w < 640.0 }
+
+pub fn State.frame(s: State) -> Frame {
+    let size = s.shelf.size.to_f32()
+    let side = if s.shelf.index_open && !s.is_narrow() { SIDE } else { 0.0 }
+    let area = s.w - side
+    let gutter = size * 3.6
+    let edge: f32 = if area < 560.0 { 28.0 } else { 64.0 }
+    let most = size * 33.0
+    // Two pages side by side once each can hold a comfortable line.
+    let two = area - edge * 2.0 - gutter >= size * 25.0 * 2.0
+    let width = std.num.min(most, if two { (area - edge * 2.0 - gutter) / 2.0 } else { area - edge * 2.0 })
+    let used = if two { width * 2.0 + gutter } else { width }
+    Frame {
+        side
+        two
+        gutter
+        margin: (area - used) / 2.0
+        column: rreader.page.Column { width: std.f32.floor(width), height: std.num.max(s.h - BAR - FOOT - 44.0, size * 6.0), size }
+    }
+}
+
+pub fn State.step(s: State) -> u64 { if s.frame().two { 2 } else { 1 } }
+
+/// Shows `page`. With two pages on show, the left one is always even.
+pub fn State.show(mut s: State, page: u64) {
+    let n = s.pages.len()
+    let p = std.num.min(page, if n > 0 { n - 1 } else { 0 })
+    if s.step() == 2 { p = p - p % 2 }
+    s.page = p
+}
+
+/// After a change of layout, finds the page that holds the reader's place.
+pub fn State.settle(mut s: State) {
+    let p = s.pages.page_of(s.place)
+    s.show(p)
+    s.stale = false
+}
+
+/// The index entry for what is on show. A chapter that opens on the right-hand page counts.
+pub fn State.entry(s: State) -> Option<u64> {
+    let last = std.num.min(s.page + s.step(), s.pages.len())
+    let (_, z) = s.pages.lines_of(if last > 0 { last - 1 } else { 0 })
+    if z == 0 { return .None }
+    let here = s.pages.place(s.page).block
+    // An entry that starts in view wins over the one that merely continues.
+    for i in 0..s.book.index.len() {
+        let b = s.book.index[i].block
+        if b >= here && b <= s.pages.lines[z - 1].block { return .Some(i) }
+    }
+    s.book.entry_at(s.pages.place(s.page))
+}
+
+/// How much of the book is behind the reader, from 0 to 1.
+pub fn State.progress(s: State) -> f32 {
+    let n = s.pages.len()
+    if n <= s.step() { return 1.0 }
+    std.num.min(s.page.to_f32() / (n - s.step()).to_f32(), 1.0)
+}
+
+priv fn turn(mut s: State, by: i64) {
+    let step = s.step()
+    let p = s.page
+    if by > 0 {
+        if p + step < s.pages.len() { p += step } else { return }
+    } else {
+        p = if p >= step { p - step } else { 0 }
+    }
+    s.page = p
+    s.place = s.pages.place(p)
+    s.moved = true
+}
+
+priv fn jump(mut s: State, to: rreader.book.Place) {
+    if s.pages.page_of(to) != s.pages.page_of(s.place) {
+        s.trail.push(s.place)
+    }
+    s.place = to
+    s.settle()
+    s.moved = true
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Open { path } => { s.todo = .Open { path: move path } }
+        .Folder { path } => { s.todo = .List { path: move path } }
+        .ToShelf => {
+            s.screen = .Shelf
+            s.trouble = ""
+            s.todo = .List { path: s.folder.clone() }
+        }
+        .Forget { path } => {
+            s.shelf.books.retain { b => b.path != path }
+            s.moved = true
+        }
+        .Turn { by } => { if s.screen is .Book { turn(mut s, by) } }
+        .Start => { if s.screen is .Book { jump(mut s, rreader.book.Place {}) } }
+        .Finish => {
+            if s.screen is .Book {
+                let end = s.pages.place(s.pages.len() - 1)
+                jump(mut s, end)
+            }
+        }
+        .Go { block, at, end } => {
+            s.lit = if end > at { .Some((block, at, end)) } else { .None }
+            s.peek = false
+            jump(mut s, rreader.book.Place { block, at })
+        }
+        .Back => {
+            if (try s.trail.pop()).ok() is .Some(p) {
+                s.place = p
+                s.settle()
+                s.moved = true
+            }
+        }
+        .ToggleIndex => {
+            if s.is_narrow() {
+                s.peek = !s.peek
+                return
+            }
+            s.shelf.index_open = !s.shelf.index_open
+            s.stale = true
+            s.moved = true
+        }
+        .Larger => { if s.shelf.size < 34 { s.shelf.size += 1; s.stale = true; s.moved = true } }
+        .Smaller => { if s.shelf.size > 12 { s.shelf.size -= 1; s.stale = true; s.moved = true } }
+        .NextLook => {
+            s.shelf.look = (s.shelf.look + 1) % 3
+            s.repaint = true
+            s.moved = true
+        }
+        .Query { text } => {
+            s.hits = rreader.search.find(s.book, text)
+            s.query = move text
+            s.lit = .None
+        }
+        .ToSearch => {
+            if s.screen is .Book {
+                if s.is_narrow() {
+                    s.peek = true
+                } else if !s.shelf.index_open {
+                    s.shelf.index_open = true
+                    s.stale = true
+                }
+                cmds.focus(search_id())
+            }
+        }
+        .Escape => {
+            if !s.query.is_empty() || s.lit is .Some(_) {
+                s.query = ""
+                s.hits = []
+                s.lit = .None
+            } else {
+                s.peek = false
+            }
+        }
+        .Wheel { dy, ns } => {
+            if !(s.screen is .Book) { return }
+            // One page for each push of the wheel, and a pause while a trackpad coasts.
+            if ns > s.wheel_ns + 400_000_000 { s.wheel = 0.0 }
+            s.wheel += dy
+            if std.f32.abs(s.wheel) >= 40.0 && ns > s.wheel_ns + 250_000_000 {
+                let by: i64 = if s.wheel > 0.0 { 1 } else { - 1 }
+                turn(mut s, by)
+                s.wheel = 0.0
+                s.wheel_ns = ns
+            }
+        }
+        .Resized { w, h } => {
+            if w > 0.0 && (w != s.w || h != s.h) {
+                s.w = w
+                s.h = h
+                s.stale = true
+            }
+        }
+        .Seek { thousandths } => {
+            let n = s.pages.len()
+            if n > 0 {
+                let p = thousandths * (n - 1) / 1000
+                let to = s.pages.place(p)
+                jump(mut s, to)
+            }
+        }
+    }
+}
+
+pub fn index_id() -> ui.Id { ui.key("root").child("side").child("index") }
+
+pub fn search_id() -> ui.Id { ui.key("root").child("side").child("find").child("search") }
+
+/// How far the index must scroll to bring the current chapter into view, given how far it is
+/// scrolled now. `.None` leaves it alone.
+pub fn State.index_scroll(s: State, now: f32) -> Option<f32> {
+    if !(s.screen is .Book) || !s.shelf.index_open || !s.query.is_empty() { return .None }
+    let .Some(i) = s.entry() else { return .None }
+    let view = s.h - 122.0
+    let most = s.book.index.len().to_f32() * ROW + 14.0 - view
+    let y = i.to_f32() * ROW
+    if most <= 0.0 || (y >= now && y + ROW <= now + view) { return .None }
+    .Some(std.num.clamp(y - view * 0.4, 0.0, most))
+}

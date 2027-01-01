@@ -1,0 +1,221 @@
+/// Plain text, in UTF-8, UTF-16 or Windows-1252. Chapters are found by how their titles look.
+namespace rreader.formats
+
+/// Windows-1252 bytes 0x80 to 0x9F.
+pub const CP1252: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+]
+
+pub fn push_char(mut out: std.bytes.Bytes, u: u32) {
+    if u < 0x80 {
+        out.push_byte(u.to_u8())
+    } else if u < 0x800 {
+        out.push_byte((0xC0 | (u >> 6)).to_u8())
+        out.push_byte((0x80 | (u & 0x3F)).to_u8())
+    } else if u < 0x10000 {
+        if u >= 0xD800 && u <= 0xDFFF { return }
+        out.push_byte((0xE0 | (u >> 12)).to_u8())
+        out.push_byte((0x80 | ((u >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (u & 0x3F)).to_u8())
+    } else if u < 0x110000 {
+        out.push_byte((0xF0 | (u >> 18)).to_u8())
+        out.push_byte((0x80 | ((u >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((u >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (u & 0x3F)).to_u8())
+    }
+}
+
+pub fn from_cp1252(d: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(d.len + d.len / 8)
+    for c in d {
+        let u = if c >= 0x80 && c < 0xA0 { CP1252[c.to_u64() - 0x80] } else { c.to_u32() }
+        push_char(mut out, u)
+    }
+    out.into_vec()
+}
+
+pub fn from_utf16(d: [u8], big: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(d.len)
+    let i: u64 = 0
+    let high: u32 = 0
+    while i + 1 < d.len {
+        let a = d[i].to_u32()
+        let b = d[i + 1].to_u32()
+        let u = if big { (a << 8) | b } else { (b << 8) | a }
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 {
+            high = u
+        } else if u >= 0xDC00 && u < 0xE000 {
+            if high != 0 { push_char(mut out, 0x10000 + ((high - 0xD800) << 10) + (u - 0xDC00)) }
+            high = 0
+        } else {
+            push_char(mut out, u)
+        }
+    }
+    out.into_vec()
+}
+
+/// The file as UTF-8, whatever it was written in.
+pub fn to_utf8(d: [u8]) -> Vec<u8> {
+    if d.len >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { return d[3..].to_vec() }
+    if d.len >= 2 && d[0] == 0xFF && d[1] == 0xFE { return from_utf16(d[2..], false) }
+    if d.len >= 2 && d[0] == 0xFE && d[1] == 0xFF { return from_utf16(d[2..], true) }
+    if std.bytes.is_valid_utf8(d) { return d.to_vec() }
+    from_cp1252(d)
+}
+
+pub fn read_text(data: [u8]) -> rreader.book.Book {
+    let src = std.text.from_utf8_lossy(to_utf8(data)).replace("\r\n", "\n").replace("\r", "\n")
+    let lines = src.split("\n")
+    // Hard-wrapped files separate paragraphs with a blank line; others put one on each line.
+    let blanks: u64 = 0
+    let full: u64 = 0
+    let long: u64 = 0
+    for l in lines {
+        if l.trim().is_empty() {
+            blanks += 1
+        } else {
+            full += 1
+            if l.len() > 100 { long += 1 }
+        }
+    }
+    let wrapped = blanks * 12 > full && long * 5 < full
+    let b = rreader.book.Builder.new()
+    b.book.format = "Text"
+    let (titles, listed) = contents(lines)
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].trim().is_empty() {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        if wrapped { while j < lines.len() && !lines[j].trim().is_empty() { j += 1 } }
+        let first = lines[i].trim()
+        let alone = (i == 0 || lines[i - 1].trim().is_empty()) && (j >= lines.len() || lines[j].trim().is_empty())
+        let level: u8 = if i < listed || !alone {
+            0
+        } else if titles.contains_str(title_key(first)) {
+            1
+        } else {
+            title_level(first, j - i, titles.len() > 0)
+        }
+        if level > 0 {
+            b.kind = .Heading
+            b.level = level
+            let hashes: u64 = 0
+            while hashes < first.len() && first.byte(hashes) == '#' { hashes += 1 }
+            for k in i..j {
+                if k > i { b.line_break() }
+                b.add_folded(if k == i { first[hashes..].trim() } else { lines[k].trim() })
+            }
+        } else {
+            let short: u64 = 0
+            for k in i..j { if lines[k].trim().len() < 50 { short += 1 } }
+            let verse = j - i >= 2 && short == j - i
+            b.kind = if verse { rreader.book.Kind.Verse } else { rreader.book.Kind.Para }
+            b.level = 0
+            for k in i..j {
+                if k > i && verse { b.line_break() }
+                b.add_folded(" ")
+                b.add_folded(lines[k])
+            }
+        }
+        b.flush()
+        i = j
+    }
+    b.finish()
+}
+
+/// The titles in the book's own contents list, and the line where that list ends. Only titles that
+/// turn up again later in the file count.
+priv fn contents(lines: Vec<str>) -> (Map<str, bool>, u64) {
+    let none: Map<str, bool> = Map.new()
+    let at = lines.len()
+    for i in 0..std.num.min(lines.len(), 1500) {
+        if is_contents_title(lines[i]) {
+            at = i + 1
+            break
+        }
+    }
+    if at >= lines.len() { return (move none, 0) }
+    let seen: Map<str, bool> = Map.new()
+    let last = at
+    let i = at
+    while i < lines.len() && i < at + 1000 {
+        let key = title_key(lines[i])
+        if key.is_empty() {
+            i += 1
+            continue
+        }
+        if key.len() > 100 || seen.contains_str(key) { break }
+        seen.insert(move key, true)
+        i += 1
+        last = i
+    }
+    let found: Map<str, bool> = Map.new()
+    for k in last..lines.len() {
+        let key = title_key(lines[k])
+        if !key.is_empty() && seen.contains_str(key) { found.insert(move key, true) }
+    }
+    if found.len() < 2 { return (move none, 0) }
+    (move found, last)
+}
+
+/// A title reduced to what its line in a contents list and its heading share: lower case, no page
+/// number, no dots.
+priv fn title_key(s: str) -> str {
+    let t = std.text.lower(rreader.book.one_line(s))
+    let n = t.len()
+    let digit: u8 = '0'
+    while n > 0 {
+        let c = t.byte(n - 1)
+        if (c >= digit && c <= '9') || c == ' ' || c == '.' || c == '_' { n -= 1 } else { break }
+    }
+    if n == 0 { t } else { t[0..n].clone() }
+}
+
+/// 1 or 2 when a line standing alone reads like a chapter title, otherwise 0.
+priv fn title_level(s: str, run: u64, known: bool) -> u8 {
+    if s.starts_with("# ") { return 1 }
+    if s.starts_with("## ") { return 2 }
+    if s.starts_with("### ") { return 3 }
+    if run > 2 || s.len() > 80 { return 0 }
+    if is_numeral(s) { return 2 }
+    if known { return 0 }
+    let low = std.text.lower(s)
+    for w in ["chapter ", "capítulo ", "capitulo ", "part ", "parte ", "book ", "libro ", "canto ", "acto ", "act ", "prólogo", "prologue", "epílogo", "epilogue", "introducción", "introduction", "prefacio", "preface"] {
+        if low.starts_with(w) && !s.ends_with(",") && s.len() < 70 { return 1 }
+    }
+    // All capitals, with at least four letters, and neither a signature nor a salutation.
+    if low != s && std.text.upper(s) == s && !s.starts_with("—") && !s.ends_with("—") && !s.ends_with(",") && !s.ends_with(":") {
+        let letters: u64 = 0
+        for c in s.chars() {
+            let u: u32 = c
+            if rreader.book.is_upper(u) { letters += 1 }
+        }
+        if letters >= 4 { return 1 }
+    }
+    0
+}
+
+priv fn is_numeral(s: str) -> bool {
+    let t = if s.ends_with(".") { s[0..(s.len() - 1)].clone() } else { s.clone() }
+    if t.is_empty() || t.len() > 8 || t == "L" || t == "C" { return false }
+    for i in 0..t.len() {
+        match t.byte(i) {
+            'I' | 'V' | 'X' | 'L' | 'C' => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+pub fn is_contents_title(s: str) -> bool {
+    if s.len() > 60 { return false }
+    match title_key(s) {
+        "índice" | "indice" | "contents" | "contenido" | "contenidos" | "table of contents" | "tabla de contenidos" | "tabla de contenido" | "índice general" | "sumario" => true
+        _ => false
+    }
+}

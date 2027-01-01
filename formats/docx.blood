@@ -1,0 +1,333 @@
+/// Word documents: a zip whose word/document.xml holds the text and word/styles.xml says what
+/// each paragraph is.
+namespace rreader.formats
+
+/// What a named paragraph or character style contributes.
+priv struct WordStyle {
+    name: str = ""
+    base: str = ""
+    level: u8 = 0
+    on: u8 = 0
+    center: bool = false
+    toc: bool = false
+}
+
+priv fn zip_options() -> zip.Options { zip.Options { max_archive_bytes: 536_870_912, max_entry_bytes: 268_435_456, max_inflated_bytes: 536_870_912, max_inflate_bytes: 268_435_456 } }
+
+pub fn read_docx(data: [u8]) -> rreader.book.Book fails { rreader.book.Unreadable } {
+    let pack = zip.Archive.from_bytes_with(data, zip_options()) catch {
+        _ => fail rreader.book.Unreadable { why: "This Word file is damaged or protected with a password." }
+    }
+    let doc = part(pack, "word/document.xml")
+    if doc.is_empty() { fail rreader.book.Unreadable { why: "This file is a zip archive, but not a Word document." } }
+    let styles = word_styles(part(pack, "word/styles.xml"))
+    let links = relations(part(pack, "word/_rels/document.xml.rels"))
+    let notes = word_notes(part(pack, "word/footnotes.xml"), "footnote")
+    let ends = word_notes(part(pack, "word/endnotes.xml"), "endnote")
+    let b = rreader.book.Builder.new()
+    b.book.format = "Word"
+    let core = part(pack, "docProps/core.xml")
+    b.book.title = element(core, "dc:title")
+    b.book.author = element(core, "dc:creator")
+    word_body(mut b, doc, styles, links, notes, ends, pack)
+    b.finish()
+}
+
+priv fn part(pack: zip.Archive, path: str) -> Vec<u8> { pack.bytes(path, zip_options()) ?? [] }
+
+priv fn element(src: [u8], name: str) -> str {
+    let at: u64 = 0
+    loop {
+        let t = rreader.markup.next(src, at)
+        if t.kind is .End { return "" }
+        at = t.end
+        if t.kind is .Open && t.is(src, name) {
+            let end = std.bytes.find(src, at, src.len, "</")
+            return rreader.markup.plain(src[at..end])
+        }
+    }
+}
+
+/// Whether a switch such as `<w:b/>` is on. `w:val` of 0, false or none turns it off.
+priv fn switched(t: rreader.markup.Tag, src: [u8]) -> bool {
+    match t.attr(src, "w:val") {
+        .Some(v) => !(v == "0" || v == "false" || v == "none" || v == "off")
+        .None => true
+    }
+}
+
+priv fn digit_of(s: str) -> u8 {
+    let n = std.num.parse_u64(s) ?? 99
+    if n < 99 { n.to_u8() } else { 99 }
+}
+
+priv fn word_styles(src: [u8]) -> Map<str, WordStyle> {
+    let out: Map<str, WordStyle> = Map.new()
+    let id = ""
+    let cur = WordStyle {}
+    let at: u64 = 0
+    loop {
+        let t = rreader.markup.next(src, at)
+        if t.kind is .End { break }
+        at = t.end
+        if t.kind is .Text { continue }
+        if t.is(src, "w:style") {
+            if t.kind is .Close {
+                out.insert(id.clone(), cur.clone())
+                id = ""
+            } else {
+                id = t.attr(src, "w:styleId") ?? ""
+                cur = WordStyle {}
+            }
+            continue
+        }
+        if id.is_empty() || !t.opens() { continue }
+        if t.is(src, "w:name") {
+            cur.name = std.text.lower(t.attr(src, "w:val") ?? "")
+            if cur.name == "title" { cur.level = 1 }
+            if cur.name.starts_with("heading ") {
+                let n = digit_of(cur.name[8..])
+                if n >= 1 && n <= 9 { cur.level = std.num.min(n, 6) }
+            }
+            cur.toc = cur.name.starts_with("toc ") || cur.name == "table of figures"
+        } else if t.is(src, "w:basedOn") {
+            cur.base = t.attr(src, "w:val") ?? ""
+        } else if t.is(src, "w:outlineLvl") {
+            let n = digit_of(t.attr(src, "w:val") ?? "")
+            if n < 6 { cur.level = n + 1 }
+        } else if t.is(src, "w:jc") {
+            cur.center = (t.attr(src, "w:val") ?? "") == "center"
+        } else if t.is(src, "w:i") && switched(t, src) {
+            cur.on |= rreader.book.ITALIC
+        } else if t.is(src, "w:b") && switched(t, src) {
+            cur.on |= rreader.book.BOLD
+        }
+    }
+    // A style inherits whatever it does not set.
+    let all = out.keys()
+    for key in all {
+        let base = (out.lookup_str(key) ?? WordStyle {}).base
+        let hops: u64 = 0
+        while !base.is_empty() && hops < 12 {
+            let up = out.lookup_str(base) ?? WordStyle {}
+            out.modify(key, { mut s =>
+                if s.level == 0 { s.level = up.level }
+                s.on |= up.on
+                s.center = s.center || up.center
+                s.toc = s.toc || up.toc
+            })
+            base = up.base.clone()
+            hops += 1
+        }
+    }
+    out
+}
+
+priv fn relations(src: [u8]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let at: u64 = 0
+    loop {
+        let t = rreader.markup.next(src, at)
+        if t.kind is .End { break }
+        at = t.end
+        if t.opens() && t.is(src, "Relationship") {
+            out.insert(t.attr(src, "Id") ?? "", t.attr(src, "Target") ?? "")
+        }
+    }
+    out
+}
+
+priv fn word_notes(src: [u8], kind: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let at: u64 = 0
+    let tag = "w:$kind"
+    loop {
+        let t = rreader.markup.next(src, at)
+        if t.kind is .End { break }
+        at = t.end
+        if t.kind is .Open && t.is(src, tag) {
+            let end = std.bytes.find(src, at, src.len, "</$tag>")
+            out.insert(t.attr(src, "w:id") ?? "", rreader.markup.plain(src[at..end]))
+            at = end
+        }
+    }
+    out
+}
+
+priv fn word_kind(s: WordStyle, center: bool) -> rreader.book.Kind {
+    let n = s.name
+    if n.contains("poem") || n.contains("verse") || n.contains("verso") || n.contains("poema") { return .Verse }
+    if center { return .Center }
+    if n.contains("quote") || n.contains("cita") || n.contains("epigraph") || n.contains("epígrafe") { return .Quote }
+    if n.contains("code") || n.contains("preformatted") { return .Pre }
+    if n.starts_with("list ") { return .Item }
+    .Para
+}
+
+priv fn word_body(
+    mut b: rreader.book.Builder,
+    src: [u8],
+    styles: Map<str, WordStyle>,
+    links: Map<str, str>,
+    notes: Map<str, str>,
+    ends: Map<str, str>,
+    pack: zip.Archive,
+) {
+    let text = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let style = WordStyle {}
+    let center: Option<bool> = .None
+    let level: u8 = 0
+    let run: u8 = 0
+    let run_off: u8 = 0
+    let caps = false
+    let in_run_props = false
+    let in_text = false
+    let skip: u64 = 0
+    let row: u64 = 0
+    let waiting: Vec<str> = []
+    let after = false
+    let wide: u64 = 0
+    let count: u64 = 0
+    let pics: Map<str, u64> = Map.new()
+    loop {
+        let t = rreader.markup.next(src, at)
+        if t.kind is .End { break }
+        at = t.end
+        if t.kind is .Text {
+            if !in_text || skip > 0 || style.toc { continue }
+            b.style = (style.on & ~run_off) | run
+            rreader.markup.text_into(src, t, mut text)
+            if caps {
+                let up = std.text.upper(std.text.from_utf8_lossy(text.view_of()))
+                b.add(up)
+            } else {
+                b.add(text.view_of())
+            }
+            continue
+        }
+        // Word repeats drawings for older versions inside mc:Fallback.
+        if t.is(src, "mc:Fallback") {
+            if t.kind is .Open { skip += 1 } else if t.kind is .Close && skip > 0 { skip -= 1 }
+            continue
+        }
+        if skip > 0 { continue }
+        let open = t.opens()
+        match t.name(src) {
+            "w:p" => {
+                if t.kind is .Open {
+                    style = WordStyle {}
+                    center = .None
+                    level = 0
+                    run = 0
+                    run_off = 0
+                } else {
+                    if style.level > 0 && level == 0 { level = style.level }
+                    if level == 1 && !b.is_blank() { put_notes(mut b, mut waiting, style) }
+                    if row > 0 && t.kind is .Close {
+                        b.style = 0
+                        if !b.is_blank() { b.add("\u{2003}") }
+                    } else {
+                        b.kind = if level > 0 { rreader.book.Kind.Heading } else { word_kind(style, center ?? style.center) }
+                        b.level = level
+                        // An empty paragraph is how many people leave a gap.
+                        if b.is_blank() && !style.toc { b.space = true }
+                        b.flush()
+                        if after { b.space = true }
+                        after = false
+                    }
+                }
+            }
+            "w:tr" => {
+                if t.kind is .Close {
+                    if row > 0 { row -= 1 }
+                    b.kind = .Pre
+                    b.level = 0
+                    b.flush()
+                } else if t.kind is .Open {
+                    row += 1
+                }
+            }
+            "w:pstyle" => {
+                style = styles.lookup_str(t.attr(src, "w:val") ?? "") ?? WordStyle {}
+                if style.toc { drop_contents_title(mut b) }
+            }
+            "w:spacing" => {
+                if open && !in_run_props && (std.num.parse_u64(t.attr(src, "w:before") ?? "") ?? 0) >= 100 { b.space = true }
+                if open && !in_run_props && (std.num.parse_u64(t.attr(src, "w:after") ?? "") ?? 0) >= 100 { after = true }
+            }
+            "w:jc" => { center = .Some((t.attr(src, "w:val") ?? "") == "center") }
+            "w:outlinelvl" => {
+                let n = digit_of(t.attr(src, "w:val") ?? "")
+                if n < 6 { level = n + 1 }
+            }
+            "w:r" => {
+                run = 0
+                run_off = 0
+                caps = false
+            }
+            "w:rpr" => { in_run_props = t.kind is .Open }
+            "w:i" => { if in_run_props && open { if switched(t, src) { run |= rreader.book.ITALIC } else { run_off |= rreader.book.ITALIC } } }
+            "w:b" => { if in_run_props && open { if switched(t, src) { run |= rreader.book.BOLD } else { run_off |= rreader.book.BOLD } } }
+            "w:caps" => { if in_run_props && open { caps = switched(t, src) } }
+            "w:vertalign" => { if in_run_props && open && (t.attr(src, "w:val") ?? "") == "superscript" { run |= rreader.book.SUPER } }
+            "w:t" => { in_text = t.kind is .Open }
+            "w:tab" => { if open && !in_run_props && !b.is_blank() && !style.toc { b.add(" ") } }
+            "w:br" | "w:cr" => { if open && (t.attr(src, "w:type") ?? "") != "page" { b.line_break() } }
+            "w:nobreakhyphen" => { if open { b.add("\u{2011}") } }
+            "w:footnotereference" | "w:endnotereference" => {
+                if open {
+                    let id = t.attr(src, "w:id") ?? ""
+                    let note = if t.is(src, "w:footnoteReference") { notes.lookup_str(id) ?? "" } else { ends.lookup_str(id) ?? "" }
+                    if !note.is_empty() {
+                        count += 1
+                        b.style = rreader.book.SUPER
+                        b.add("$count")
+                        waiting.push("$count. $note")
+                    }
+                }
+            }
+            "wp:extent" => { if open { wide = (std.num.parse_u64(t.attr(src, "cx") ?? "") ?? 0) / 12_700 } }
+            "a:blip" | "v:imagedata" => {
+                if open {
+                    let id = t.attr(src, "r:embed") ?? t.attr(src, "r:id") ?? ""
+                    let target = links.lookup_str(id) ?? ""
+                    if !target.is_empty() { place_picture(mut b, pack, target, wide, mut pics) }
+                }
+            }
+            _ => {}
+        }
+    }
+    b.kind = .Para
+    b.level = 0
+    b.flush()
+    put_notes(mut b, mut waiting, WordStyle {})
+}
+
+/// The index replaces the printed contents list, so the list's own title goes too.
+priv fn drop_contents_title(mut b: rreader.book.Builder) {
+    let n = b.book.blocks.len()
+    if n > 0 && is_contents_title(b.book.blocks[n - 1].text) { b.book.blocks.truncate(n - 1) }
+}
+
+/// Footnotes go at the end of the chapter that cites them. The heading already collected stays in
+/// `b`, so it is set aside while the notes go in.
+priv fn put_notes(mut b: rreader.book.Builder, mut waiting: Vec<str>, _style: WordStyle) {
+    if waiting.is_empty() { return }
+    let list = std.mem.replace(mut waiting, [])
+    b.book.blocks.push(rreader.book.Block { kind: .Rule })
+    for n in list { b.book.blocks.push(rreader.book.Block { kind: .Note, text: n.clone() }) }
+}
+
+priv fn place_picture(mut b: rreader.book.Builder, pack: zip.Archive, target: str, wide: u64, mut pics: Map<str, u64>) {
+    let path = if target.starts_with("/") { target[1..].clone() } else { std.path.normalize("word/$target") }
+    let slot = pics.lookup_str(path) ?? std.u64.MAX
+    if slot == std.u64.MAX {
+        let bytes = part(pack, path)
+        if bytes.is_empty() { return }
+        slot = b.book.pictures.len()
+        b.book.pictures.push(move bytes)
+        pics.insert(move path, slot)
+    }
+    b.book.blocks.push(rreader.book.Block { kind: .Picture, picture: slot, wide })
+}

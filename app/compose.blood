@@ -1,0 +1,455 @@
+/// Sets a book in pages: breaks paragraphs into lines, justifies them, and fills columns.
+namespace rreader.page
+
+pub const FACE_TEXT: u8 = 16
+pub const FACE_ITALIC: u8 = 17
+pub const FACE_BOLD: u8 = 18
+
+/// Measures bytes `a..b` of `text` with the window's own fonts, so that what fits here fits on
+/// screen. Without a window every character counts as half as wide as the type is tall.
+priv fn width_of(host: Option<ui.engine.HostText>, text: Vec<u8>, a: u64, b: u64, font: ui.Font) -> f32 needs { ui.WindowHost } {
+    if host is .Some(h) { return h.line(font, text, a.to_u32(), (b - a).to_u32()).w }
+    let n: u64 = 0
+    for i in a..b { if text[i] & 0xC0 != 0x80 { n += 1 } }
+    n.to_f32() * font.effective_pt() * 0.5
+}
+
+/// The column of text on a page, in points.
+@derive(Copy, Eq)
+pub struct Column {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub size: f32 = 18.0
+}
+
+/// A piece of a word in one style: bytes `a..b` of a block's text.
+@derive(Copy)
+pub struct Item {
+    pub block: u32
+    pub a: u32
+    pub b: u32
+    pub style: u8
+    /// Whether a space comes before it on its line.
+    pub space: bool
+    /// Whether the word goes on in the next line, after a hyphen.
+    pub hyphen: bool = false
+    /// Whether a line may break before it although there is no space, as after a dash.
+    priv brk: bool
+    priv w: f32
+}
+
+@derive(Copy)
+pub struct Line {
+    pub first: u64
+    pub count: u64
+    pub block: u64
+    pub x: f32
+    pub y: f32
+    pub h: f32
+    /// The width of each space.
+    pub gap: f32
+    pub size: f32
+    pub kind: rreader.book.Kind
+    /// On a picture's line, its drawn width and height.
+    pub pw: f32 = 0.0
+    pub ph: f32 = 0.0
+}
+
+pub struct Pages {
+    pub column: Column = Column {}
+    pub items: Vec<Item> = []
+    pub lines: Vec<Line> = []
+    /// The first line of each page.
+    pub starts: Vec<u64> = []
+}
+
+pub fn Pages.len(p: Pages) -> u64 { p.starts.len() }
+
+pub fn Pages.lines_of(p: Pages, page: u64) -> (u64, u64) {
+    if page >= p.starts.len() { return (0, 0) }
+    (p.starts[page], if page + 1 < p.starts.len() { p.starts[page + 1] } else { p.lines.len() })
+}
+
+/// Where a page begins in the book.
+pub fn Pages.place(p: Pages, page: u64) -> rreader.book.Place {
+    let (a, z) = p.lines_of(page)
+    if a >= z { return rreader.book.Place {} }
+    line_place(p, a)
+}
+
+priv fn line_place(p: Pages, i: u64) -> rreader.book.Place {
+    let l = p.lines[i]
+    rreader.book.Place { block: l.block, at: if l.count > 0 { p.items[l.first].a.to_u64() } else { 0 } }
+}
+
+/// The page that shows `at`.
+pub fn Pages.page_of(p: Pages, at: rreader.book.Place) -> u64 {
+    let lo: u64 = 0
+    let hi = p.starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if at.before(p.place(mid)) { hi = mid } else { lo = mid }
+    }
+    lo
+}
+
+pub fn font_of(style: u8, size: f32) -> ui.Font {
+    let face = if style & rreader.book.MONO != 0 {
+        ui.FACE_MONO
+    } else if style & rreader.book.BOLD != 0 {
+        FACE_BOLD
+    } else if style & rreader.book.ITALIC != 0 {
+        FACE_ITALIC
+    } else {
+        FACE_TEXT
+    }
+    let scale: f32 = if style & rreader.book.SUPER != 0 { 0.66 } else if style & rreader.book.MONO != 0 { 0.86 } else { 1.0 }
+    ui.Font.sized(size * scale, face)
+}
+
+/// How a kind of block is set.
+@derive(Copy)
+priv struct Manner {
+    size: f32
+    pitch: f32
+    left: f32 = 0.0
+    right: f32 = 0.0
+    first: f32 = 0.0
+    hang: f32 = 0.0
+    justify: bool = false
+    center: bool = false
+    before: f32 = 0.0
+    after: f32 = 0.0
+    style: u8 = 0
+}
+
+priv fn manner(b: rreader.book.Block, prior: Option<rreader.book.Kind>, size: f32, narrow: bool) -> Manner {
+    let pitch = size * 1.52
+    let changed = !(prior is .Some(k) && k == b.kind)
+    let m = Manner { size, pitch }
+    match b.kind {
+        .Heading => {
+            let k: f32 = if b.level <= 1 { 1.75 } else if b.level == 2 { 1.25 } else { 1.05 }
+            m.size = size * k
+            m.pitch = m.size * 1.3
+            m.center = true
+            m.before = if b.level <= 1 { size * 3.2 } else { size * 1.8 }
+            m.after = if b.level <= 1 { size * 1.7 } else { size * 0.8 }
+            m.style = if b.level <= 1 { 0 } else { rreader.book.BOLD }
+        }
+        .Para => {
+            m.justify = true
+            // The first paragraph after a heading or a break starts flush.
+            m.first = if prior is .Some(.Para) && !b.gap { size * 1.35 } else { 0.0 }
+            m.before = if b.gap || changed && prior is .Some(.Verse | .Quote | .Center | .Pre) { pitch * 0.55 } else { 0.0 }
+        }
+        .Quote => {
+            m.size = size * 0.95
+            m.left = size * 1.7
+            m.right = size * 1.7
+            m.justify = true
+            m.before = if changed || b.gap { pitch * 0.55 } else { 0.0 }
+        }
+        .Verse => {
+            m.left = if narrow { 0.0 } else { size * 1.7 }
+            m.hang = size * 1.4
+            m.before = if b.gap || changed { pitch * 0.6 } else { 0.0 }
+        }
+        .Center => {
+            m.center = true
+            m.before = if b.gap || changed { pitch * 0.45 } else { 0.0 }
+        }
+        .Pre => {
+            m.size = size * 0.94
+            m.left = size * 1.7
+            m.hang = size * 1.4
+            m.before = if changed { pitch * 0.55 } else { 0.0 }
+        }
+        .Item => {
+            m.left = size * 1.5
+            m.justify = true
+            m.before = if changed { pitch * 0.3 } else { 0.0 }
+        }
+        .Note => {
+            m.size = size * 0.82
+            m.pitch = m.size * 1.45
+            m.justify = true
+            m.before = m.size * 0.35
+        }
+        .Rule | .Picture => {
+            m.center = true
+            m.before = pitch * 0.5
+            m.after = pitch * 0.5
+        }
+    }
+    m
+}
+
+/// Lays out the whole book. `sizes` holds each picture's width and height in points.
+pub fn compose(book: rreader.book.Book, column: Column, sizes: Vec<(f32, f32)>, host: Option<ui.engine.HostText>) -> Pages needs { ui.WindowHost } {
+    let spanish = rreader.hyphen.is_spanish(book)
+    let out = Pages { column }
+    let seen: Map<str, f32> = Map.with_capacity(20_000)
+    let y: f32 = 0.0
+    let fresh = true
+    let prior: Option<rreader.book.Kind> = .None
+    let chapters = openings(book)
+    let run: Vec<Item> = []
+    let gap_after: f32 = 0.0
+    for bi in 0..book.blocks.len() {
+        let kind = book.blocks[bi].kind
+        let m = manner(book.blocks[bi], prior, column.size, column.width < column.size * 29.0)
+        let before = if fresh { if kind is .Heading && book.blocks[bi].level <= 1 { m.before } else { 0.0 } } else if m.before > gap_after { m.before } else { gap_after }
+        if chapters[bi] && !fresh {
+            y = 0.0
+            fresh = true
+            before = if kind is .Heading { m.before } else { 0.0 }
+        }
+        gap_after = m.after
+        if kind is .Picture | .Rule {
+            let (pw, ph) = if kind is .Picture { fitted(sizes[book.blocks[bi].picture], book.blocks[bi].wide, column) } else { (column.size * 5.0, column.size) }
+            if pw <= 0.0 { continue }
+            if !fresh && y + before + ph > column.height {
+                y = 0.0
+                fresh = true
+                before = 0.0
+            }
+            if fresh { out.starts.push(out.lines.len()) }
+            fresh = false
+            y += before
+            out.lines.push(Line { first: out.items.len(), count: 0, block: bi, x: (column.width - pw) / 2.0, y, h: ph, gap: 0.0, size: m.size, kind, pw, ph })
+            y += ph
+            prior = .Some(kind)
+            continue
+        }
+        let text = std.bytes.of_str(book.blocks[bi].text)
+        split(text, book.blocks[bi].marks, bi.to_u32(), m.style, mut run)
+        // The space itself, measured with the rest and then taken off again.
+        let n = text.len()
+        text.push(' ')
+        run.push(Item { block: bi.to_u32(), a: n.to_u32(), b: (n + 1).to_u32(), style: m.style, space: false, brk: false, w: 0.0 })
+        for it in mut run {
+            if it.style == BREAK { continue }
+            let key = measure_key(text, it.a.to_u64(), it.b.to_u64(), it.style, m.size)
+            let w = seen.lookup_str(key) ?? 0.0 - 1.0
+            if w < 0.0 {
+                w = width_of(host, text, it.a.to_u64(), it.b.to_u64(), font_of(it.style, m.size))
+                seen.insert(move key, w)
+            }
+            it.w = w
+        }
+        let blank = run[run.len() - 1].w
+        run.truncate(run.len() - 1)
+        // A heading must not end a page.
+        if kind is .Heading && !fresh && y + before + m.pitch + column.size * 1.52 * 2.5 > column.height {
+            y = 0.0
+            fresh = true
+            before = 0.0
+        }
+        let i: u64 = 0
+        let first = true
+        // Lines in a row that ended in a hyphen. More than two look like a ladder.
+        let ladder: u64 = 0
+        while i < run.len() {
+            if run[i].style == BREAK {
+                i += 1
+                continue
+            }
+            let indent = m.left + if first { m.first } else { m.hang }
+            let room = column.width - indent - m.right
+            if spanish && m.justify && ladder < 2 { hyphenate(host, text, mut run, i, room, blank, m.size) }
+            let (next, used, spaces, last) = fill(run, i, room, blank)
+            let gap = blank
+            if m.justify && !last && spaces > 0 {
+                let wide = blank + (room - used) / spaces.to_f32()
+                if wide < blank * 3.2 { gap = wide }
+            }
+            if !fresh && y + before + m.pitch > column.height + 0.5 {
+                y = 0.0
+                fresh = true
+            }
+            if fresh {
+                out.starts.push(out.lines.len())
+                if !first { before = 0.0 }
+            }
+            fresh = false
+            y += before
+            before = 0.0
+            let from = out.items.len()
+            for k in i..next {
+                let it = run[k]
+                if k == i { it.space = false }
+                out.items.push(it)
+            }
+            let x = if m.center { m.left + std.num.max((room - used) / 2.0, 0.0) } else { indent }
+            out.lines.push(Line { first: from, count: next - i, block: bi, x, y, h: m.pitch, gap, size: m.size, kind })
+            y += m.pitch
+            ladder = if run[next - 1].hyphen { ladder + 1 } else { 0 }
+            first = false
+            i = next
+        }
+        prior = .Some(kind)
+    }
+    if out.starts.is_empty() { out.starts.push(0) }
+    move out
+}
+
+/// Blocks that open a chapter, and so a page.
+priv fn openings(book: rreader.book.Book) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(book.blocks.len(), false)
+    for i in 0..out.len() {
+        if book.blocks[i].kind is .Heading && book.blocks[i].level <= 1 {
+            // A part title and its first chapter share a page.
+            let near = false
+            for k in (if i > 2 { i - 2 } else { 0 })..i { if book.blocks[k].kind is .Heading { near = true } }
+            out[i] = !near
+        }
+    }
+    for e in book.index {
+        if e.depth == 0 && !e.title.starts_with("Page ") { out[e.block] = true }
+    }
+    move out
+}
+
+priv fn fitted(pt: (f32, f32), wide: u64, c: Column) -> (f32, f32) {
+    let (w, h) = pt
+    if w <= 0.0 || h <= 0.0 { return (0.0, 0.0) }
+    let k: f32 = 1.0
+    if wide > 0 {
+        // The book says how wide to draw it, for type of about 11 points.
+        k = wide.to_f32() * c.size / 11.0 / w
+    } else if w > h * 8.0 && w > c.size * 9.0 {
+        // A thin ornament between sections.
+        k = c.size * 9.0 / w
+    }
+    if w * k > c.width { k = c.width / w }
+    if h * k > c.height { k = c.height / h }
+    (w * k, h * k)
+}
+
+priv const BREAK: u8 = 255
+
+priv fn measure_key(text: Vec<u8>, a: u64, b: u64, style: u8, size: f32) -> str {
+    let k = std.bytes.Bytes.with_capacity(b - a + 4)
+    k.push_bytes(text.view_of()[a..b])
+    k.push_byte(1)
+    k.push_byte(style + 1)
+    k.push_u64((size * 16.0).to_u64())
+    std.text.from_utf8_lossy(k.view_of())
+}
+
+/// Cuts a block's text where a line may break and where the style changes.
+priv fn split(t: Vec<u8>, marks: Vec<rreader.book.Mark>, block: u32, base: u8, mut out: Vec<Item>) {
+    out.clear()
+    let n = t.len()
+    let i: u64 = 0
+    let m: u64 = 0
+    let space = false
+    let brk = false
+    while i < n {
+        if t[i] == ' ' {
+            space = true
+            i += 1
+            continue
+        }
+        if t[i] == '\n' {
+            out.push(Item { block, a: i.to_u32(), b: i.to_u32(), style: BREAK, space: false, brk: false, w: 0.0 })
+            space = false
+            brk = false
+            i += 1
+            continue
+        }
+        while m < marks.len() && marks[m].end <= i { m += 1 }
+        let style = base
+        let stop = n
+        if m < marks.len() {
+            if marks[m].start <= i {
+                style |= marks[m].style
+                stop = marks[m].end
+            } else {
+                stop = marks[m].start
+            }
+        }
+        let j = i
+        let cut = false
+        while j < stop && t[j] != ' ' && t[j] != '\n' {
+            let dash = if t[j] == '-' { 1 } else if j + 2 < n && t[j] == 0xE2 && t[j + 1] == 0x80 && (t[j + 2] == 0x94 || t[j + 2] == 0x93) { 3 } else { 0u64 }
+            if dash > 0 {
+                let started = j > i || (!space && !brk && i > 0 && t[i - 1] != '\n')
+                j += dash
+                if started && j < n && is_wordy(t[j]) {
+                    cut = true
+                    break
+                }
+            } else {
+                j += 1
+            }
+        }
+        out.push(Item { block, a: i.to_u32(), b: j.to_u32(), style, space, brk, w: 0.0 })
+        space = false
+        brk = cut
+        i = j
+    }
+}
+
+/// Whether a byte can start the next part of a word broken after a dash.
+priv fn is_wordy(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0xC2 && c < 0xE2 }
+
+/// When the next line would be set loosely, breaks the word that did not fit and leaves its start
+/// and end in `run` as two items.
+priv fn hyphenate(host: Option<ui.engine.HostText>, text: Vec<u8>, mut run: Vec<Item>, from: u64, room: f32, blank: f32, size: f32) needs { ui.WindowHost } {
+    let (next, used, spaces, last) = fill(run, from, room, blank)
+    if last || next >= run.len() || run[next].style == BREAK || !run[next].space { return }
+    let left = room - used
+    if spaces > 0 && left / spaces.to_f32() < blank * 0.45 { return }
+    let it = run[next]
+    // A word in several pieces is left alone.
+    if next + 1 < run.len() && run[next + 1].style != BREAK && !run[next + 1].space && !run[next + 1].brk { return }
+    if it.style & rreader.book.MONO != 0 { return }
+    let word = std.text.from_utf8_lossy(text.view_of()[it.a.to_u64()..it.b.to_u64()])
+    let cuts: Vec<u64> = []
+    rreader.hyphen.points(word, mut cuts)
+    let font = font_of(it.style, size)
+    let dash = width_of(host, [45], 0, 1, font)
+    let k = cuts.len()
+    while k > 0 {
+        k -= 1
+        let at = it.a.to_u64() + cuts[k]
+        let w = width_of(host, text, it.a.to_u64(), at, font) + dash
+        if blank + w > left { continue }
+        let tail = Item { block: it.block, a: at.to_u32(), b: it.b, style: it.style, space: false, brk: true, w: width_of(host, text, at, it.b.to_u64(), font) }
+        run[next] = Item { block: it.block, a: it.a, b: at.to_u32(), style: it.style, space: true, hyphen: true, brk: false, w }
+        // Slide the tail into the place after its first half.
+        run.push(tail)
+        let j = run.len() - 1
+        while j > next + 1 {
+            run.swap(j, j - 1)
+            j -= 1
+        }
+        return
+    }
+}
+
+/// Takes as much as fits in `room` from item `from`. Returns the next item, the width used, the
+/// number of spaces, and whether the paragraph or a forced line ends here.
+priv fn fill(run: Vec<Item>, from: u64, room: f32, blank: f32) -> (u64, f32, u64, bool) {
+    let used: f32 = 0.0
+    let spaces: u64 = 0
+    let i = from
+    while i < run.len() {
+        if run[i].style == BREAK { return (i, used, spaces, true) }
+        // Everything up to the next place a line may break.
+        let j = i + 1
+        let w = run[i].w
+        while j < run.len() && run[j].style != BREAK && !run[j].space && !run[j].brk {
+            w += run[j].w
+            j += 1
+        }
+        let lead = if i > from && run[i].space { blank } else { 0.0 }
+        if i > from && used + lead + w > room { return (i, used, spaces, false) }
+        used += lead + w
+        if lead > 0.0 { spaces += 1 }
+        i = j
+    }
+    (i, used, spaces, true)
+}

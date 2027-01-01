@@ -1,0 +1,288 @@
+/// How a PDF font's character codes turn into text. The `pdf` package parses the file; this adds
+/// what it leaves out: /ToUnicode maps, glyph-name encodings, and composite fonts.
+namespace rreader.formats
+
+pub struct PdfFont {
+    /// Bytes in a code: 1, or 2 for most composite fonts.
+    pub wide: bool = false
+    priv map: Map<u32, str> = Map.new()
+    priv table: Vec<u32> = []
+    priv widths: Map<u32, f64> = Map.new()
+    priv usual: f64 = 500.0
+    pub style: u8 = 0
+}
+
+/// Opens a dictionary entry and follows references. A missing or null entry is `.None`.
+priv fn entry(d: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    let home = match pdf.arena_get(doc.arena, dict) {
+        .Stream { dict: own, .. } => own
+        _ => dict
+    }
+    let .Some(id) = pdf.dict_get(d, doc.arena, doc.objstm_pool.view_of(), home, key) else { return .None }
+    let .Some(out) = (try pdf.resolve_obj(d, mut doc, id)).ok() else { return .None }
+    if pdf.arena_get(doc.arena, out) is .Null { return .None }
+    .Some(out)
+}
+
+priv fn number(d: [u8], doc: pdf.Doc, id: pdf.ObjId) -> f64 {
+    match pdf.arena_get(doc.arena, id) {
+        .Int(n) => n.to_f64()
+        .Real(s) => std.num.parse_f64(pdf.span_to_str_lossy(d, doc.arena.pool(), doc.objstm_pool.view_of(), s)) ?? 0.0
+        _ => 0.0
+    }
+}
+
+priv fn name_of(d: [u8], doc: pdf.Doc, id: pdf.ObjId) -> str {
+    match pdf.arena_get(doc.arena, id) {
+        .Name(s) => pdf.span_to_str_lossy(d, doc.arena.pool(), doc.objstm_pool.view_of(), s)
+        _ => ""
+    }
+}
+
+/// The items of an array, each resolved.
+priv fn items(d: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<pdf.ObjId> {
+    let out: Vec<pdf.ObjId> = []
+    if pdf.arena_get(doc.arena, id) is .Array { start, len } {
+        for i in 0..len.to_u64() {
+            let item = doc.arena.items()[start.to_u64() + i]
+            if (try pdf.resolve_obj(d, mut doc, item)).ok() is .Some(r) { out.push(r) }
+        }
+    }
+    move out
+}
+
+priv fn stream(d: [u8], doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> {
+    if pdf.arena_get(doc.arena, id) is .Stream { dict, data_start, data_len, .. } {
+        if data_start + data_len > d.len { return [] }
+        return pdf.decode_stream_with_dict(d, doc.arena, doc.objstm_pool.view_of(), dict, d[data_start..(data_start + data_len)], 134_217_728) ?? []
+    }
+    []
+}
+
+priv fn load_font(d: [u8], mut doc: pdf.Doc, id: pdf.ObjId, glyphs: Map<str, u32>) -> PdfFont {
+    let f = PdfFont {}
+    let kind = if entry(d, mut doc, id, "Subtype") is .Some(x) { name_of(d, doc, x) } else { "" }
+    let base = std.text.ascii_lower_str(if entry(d, mut doc, id, "BaseFont") is .Some(x) { name_of(d, doc, x) } else { "" })
+    if base.contains("italic") || base.contains("oblique") || base.ends_with("-it") || base.contains("slanted") { f.style |= rreader.book.ITALIC }
+    if base.contains("bold") || base.contains("black") || base.contains("heavy") { f.style |= rreader.book.BOLD }
+    if base.contains("courier") || base.contains("mono") { f.style |= rreader.book.MONO }
+    if kind == "Type0" {
+        f.wide = true
+        f.usual = 1000.0
+        if entry(d, mut doc, id, "DescendantFonts") is .Some(list) {
+            let kids = items(d, mut doc, list)
+            if kids.len() > 0 { composite_widths(d, mut doc, kids[0], mut f) }
+        }
+    } else {
+        simple_encoding(d, mut doc, id, base.contains("symbol"), glyphs, mut f)
+        let first = if entry(d, mut doc, id, "FirstChar") is .Some(x) { number(d, doc, x).to_u32() } else { 0 }
+        if entry(d, mut doc, id, "Widths") is .Some(list) {
+            let all = items(d, mut doc, list)
+            // A Type 3 font measures in its own units.
+            let unit = if kind == "Type3" { type3_unit(d, mut doc, id) } else { 1.0 }
+            for i in 0..all.len() { f.widths.insert(first + i.to_u32(), number(d, doc, all[i]) * unit) }
+        }
+    }
+    if entry(d, mut doc, id, "ToUnicode") is .Some(x) {
+        let src = stream(d, doc, x)
+        read_cmap(src, mut f)
+    }
+    move f
+}
+
+priv fn type3_unit(d: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> f64 {
+    if entry(d, mut doc, id, "FontMatrix") is .Some(m) {
+        let all = items(d, mut doc, m)
+        if all.len() > 0 { return number(d, doc, all[0]) * 1000.0 }
+    }
+    1.0
+}
+
+/// `/W` is a run of `first [w w w]` and `first last w`.
+priv fn composite_widths(d: [u8], mut doc: pdf.Doc, kid: pdf.ObjId, mut f: PdfFont) {
+    if entry(d, mut doc, kid, "DW") is .Some(x) { f.usual = number(d, doc, x) }
+    let .Some(list) = entry(d, mut doc, kid, "W") else { return }
+    let all = items(d, mut doc, list)
+    let i: u64 = 0
+    while i + 1 < all.len() {
+        let first = number(d, doc, all[i]).to_u32()
+        if pdf.arena_get(doc.arena, all[i + 1]) is .Array { .. } {
+            let run = items(d, mut doc, all[i + 1])
+            for k in 0..run.len() { f.widths.insert(first + k.to_u32(), number(d, doc, run[k])) }
+            i += 2
+        } else {
+            if i + 2 >= all.len() { return }
+            let last = std.num.min(number(d, doc, all[i + 1]).to_u32(), 65_535)
+            let w = number(d, doc, all[i + 2])
+            let c = first
+            while c <= last {
+                f.widths.insert(c, w)
+                c += 1
+            }
+            i += 3
+        }
+    }
+}
+
+priv fn simple_encoding(d: [u8], mut doc: pdf.Doc, id: pdf.ObjId, symbol: bool, glyphs: Map<str, u32>, mut f: PdfFont) {
+    let enc = entry(d, mut doc, id, "Encoding")
+    let base = ""
+    let diff: Option<pdf.ObjId> = .None
+    if enc is .Some(e) {
+        base = name_of(d, doc, e)
+        if base.is_empty() {
+            if entry(d, mut doc, e, "BaseEncoding") is .Some(x) { base = name_of(d, doc, x) }
+            diff = entry(d, mut doc, e, "Differences")
+        }
+    }
+    for c in 0..256u32 {
+        let u = if c < 0x80 {
+            c
+        } else if base == "MacRomanEncoding" {
+            MAC_ROMAN[(c - 0x80).to_u64()]
+        } else if base == "WinAnsiEncoding" || symbol {
+            if c < 0xA0 { CP1252[(c - 0x80).to_u64()] } else { c }
+        } else {
+            ADOBE_STANDARD[(c - 0x80).to_u64()]
+        }
+        f.table.push(u)
+    }
+    if diff is .Some(list) {
+        let all = items(d, mut doc, list)
+        let code: u64 = 0
+        for x in all {
+            if pdf.arena_get(doc.arena, x) is .Name(_) {
+                if code < 256 { f.table[code] = glyph_char(glyphs, name_of(d, doc, x)) }
+                code += 1
+            } else {
+                code = number(d, doc, x).to_u64()
+            }
+        }
+    }
+}
+
+/// Reads the `bfchar` and `bfrange` sections of a /ToUnicode map.
+priv fn read_cmap(s: [u8], mut f: PdfFont) {
+    let at: u64 = 0
+    // 0 outside, 1 in bfchar, 2 in bfrange
+    let mode: u8 = 0
+    let hex: Vec<(u64, u64)> = []
+    let in_list = false
+    while at < s.len {
+        let c = s[at]
+        if c == '<' && at + 1 < s.len && s[at + 1] != '<' {
+            let end = std.bytes.find_byte(s, at, s.len, '>')
+            hex.push((at + 1, end))
+            at = end + 1
+            if mode == 1 && hex.len() == 2 {
+                f.map.insert(hex_code(s, hex[0]), hex_text(s, hex[1], 0))
+                hex.clear()
+            } else if mode == 2 && hex.len() == 3 && !in_list {
+                let lo = hex_code(s, hex[0])
+                let hi = std.num.min(hex_code(s, hex[1]), lo + 65_535)
+                let k = lo
+                while k <= hi {
+                    f.map.insert(k, hex_text(s, hex[2], k - lo))
+                    k += 1
+                }
+                hex.clear()
+            }
+            continue
+        }
+        if c == '[' && mode == 2 { in_list = true }
+        if c == ']' && in_list {
+            in_list = false
+            if hex.len() >= 2 {
+                let lo = hex_code(s, hex[0])
+                for k in 2..hex.len() { f.map.insert(lo + (k - 2).to_u32(), hex_text(s, hex[k], 0)) }
+            }
+            hex.clear()
+        }
+        if c == 'b' {
+            if rreader.markup.starts(s, at, "beginbfchar") {
+                mode = 1
+                hex.clear()
+                at += 11
+                continue
+            }
+            if rreader.markup.starts(s, at, "beginbfrange") {
+                mode = 2
+                hex.clear()
+                at += 12
+                continue
+            }
+            if rreader.markup.starts(s, at, "begincodespacerange") {
+                // The length of the first code says how many bytes every code has.
+                let a = std.bytes.find_byte(s, at, s.len, '<')
+                let z = std.bytes.find_byte(s, a, s.len, '>')
+                if f.wide && z > a && z - a <= 3 { f.wide = false }
+            }
+        }
+        if c == 'e' && rreader.markup.starts(s, at, "endbf") { mode = 0 }
+        at += 1
+    }
+}
+
+priv fn hex_code(s: [u8], r: (u64, u64)) -> u32 {
+    let n: u32 = 0
+    let seen = 0u64
+    for i in r.0..r.1 {
+        let d = hex_digit(s[i])
+        if d > 15 || seen >= 8 { continue }
+        n = (n << 4) | d
+        seen += 1
+    }
+    n
+}
+
+/// UTF-16BE in hex, with `plus` added to the last unit.
+priv fn hex_text(s: [u8], r: (u64, u64), plus: u32) -> str {
+    let raw: Vec<u8> = []
+    let half: u32 = 99
+    for i in r.0..r.1 {
+        let d = hex_digit(s[i])
+        if d > 15 { continue }
+        if half > 15 {
+            half = d
+        } else {
+            raw.push(((half << 4) | d).to_u8())
+            half = 99
+        }
+    }
+    if raw.len() == 1 { raw = [0, raw[0]] }
+    let n = raw.len()
+    if plus > 0 && n >= 2 {
+        let unit = ((raw[n - 2].to_u32() << 8) | raw[n - 1].to_u32()) + plus
+        raw[n - 2] = (unit >> 8).to_u8()
+        raw[n - 1] = unit.to_u8()
+    }
+    std.text.from_utf8_lossy(from_utf16(raw, true))
+}
+
+/// Adds the text of `code` to `out`, with ligatures spelled out.
+pub fn PdfFont.text_into(f: PdfFont, code: u32, mut out: std.bytes.Bytes) {
+    if f.map.get_view(code) is .Some(s) {
+        for c in s.chars() {
+            let u: u32 = c
+            spell(mut out, u)
+        }
+        return
+    }
+    let u = if code.to_u64() < f.table.len() { f.table[code.to_u64()] } else { 0 }
+    if u >= 32 { spell(mut out, u) }
+}
+
+priv fn spell(mut out: std.bytes.Bytes, u: u32) {
+    match u {
+        0xFB00 => out.push_str("ff")
+        0xFB01 => out.push_str("fi")
+        0xFB02 => out.push_str("fl")
+        0xFB03 => out.push_str("ffi")
+        0xFB04 => out.push_str("ffl")
+        0xA0 => out.push_byte(' ')
+        _ => { if u >= 32 && !(u >= 0xE000 && u < 0xF900) { push_char(mut out, u) } }
+    }
+}
+
+/// A code's width in text space, where 1.0 is the font size.
+pub fn PdfFont.width(f: PdfFont, code: u32) -> f64 { (f.widths.lookup(code) ?? f.usual) / 1000.0 }

@@ -1,0 +1,473 @@
+/// Runs a PDF page's drawing commands far enough to know what text lands where.
+namespace rreader.formats
+
+/// A line of text on a page, in points from the bottom left.
+pub struct PdfLine {
+    pub page: u64
+    pub x0: f64
+    pub x1: f64
+    pub y: f64
+    pub size: f64
+    pub text: str
+    pub marks: Vec<rreader.book.Mark>
+}
+
+/// The matrix [a b 0; c d 0; e f 1].
+@derive(Copy)
+priv struct Mat { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+
+priv fn mul(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: m.a * n.a + m.b * n.c
+        b: m.a * n.b + m.b * n.d
+        c: m.c * n.a + m.d * n.c
+        d: m.c * n.b + m.d * n.d
+        e: m.e * n.a + m.f * n.c + n.e
+        f: m.e * n.b + m.f * n.d + n.f
+    }
+}
+
+@derive(Copy)
+priv struct Pen {
+    ctm: Mat = Mat {}
+    font: u64 = 0xFFFF_FFFF
+    size: f64 = 0.0
+    spread: f64 = 0.0
+    word: f64 = 0.0
+    stretch: f64 = 1.0
+    leading: f64 = 0.0
+    rise: f64 = 0.0
+}
+
+@derive(Copy)
+priv enum Operand {
+    Num(f64)
+    /// A string's bytes in the page's pool.
+    Str { a: u64, b: u64 }
+    Name { a: u64, b: u64 }
+}
+
+/// Lines as they build up, a glyph at a time.
+pub struct PdfPages {
+    pub lines: Vec<PdfLine> = []
+    priv fonts: Vec<PdfFont> = []
+    priv known: Map<u32, u64> = Map.new()
+    priv glyphs: Map<str, u32> = Map.new()
+    priv page: u64 = 0
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv marks: Vec<rreader.book.Mark> = []
+    priv x0: f64 = 0.0
+    priv x1: f64 = 0.0
+    priv y: f64 = 0.0
+    priv size: f64 = 0.0
+}
+
+pub fn PdfPages.new() -> PdfPages { PdfPages { glyphs: glyph_table() } }
+
+pub fn PdfPages.end_line(mut p: PdfPages) {
+    if p.text.is_empty() { return }
+    let s = std.text.from_utf8_lossy(p.text.view_of())
+    p.text.clear()
+    let marks = std.mem.replace(mut p.marks, [])
+    if s.trim().is_empty() { return }
+    p.lines.push(PdfLine { page: p.page, x0: p.x0, x1: p.x1, y: p.y, size: p.size, text: move s, marks: move marks })
+}
+
+/// Adds the text of one glyph that runs from `x` to `end` on the baseline `y`.
+priv fn place(mut p: PdfPages, s: [u8], x: f64, end: f64, y: f64, size: f64, style: u8) {
+    if s.len == 0 { return }
+    let blank = s.len == 1 && s[0] == ' '
+    let look = style
+    if !p.text.is_empty() {
+        let drop = std.f64.abs(y - p.y)
+        let big = if size > p.size { size } else { p.size }
+        let gap = x - p.x1
+        if drop > big * 0.45 || gap < 0.0 - big * 1.2 {
+            p.end_line()
+        } else {
+            let small = if size < p.size { size } else { p.size }
+            let last = p.text.view_of()[p.text.len() - 1]
+            if gap > small * 0.17 && last != ' ' && !blank { p.text.push_byte(' ') }
+            if y - p.y > p.size * 0.15 && size < p.size * 0.85 { look |= rreader.book.SUPER }
+        }
+    }
+    if p.text.is_empty() {
+        if blank { return }
+        p.x0 = x
+        p.y = y
+        p.size = size
+    }
+    // A line is as big as its full-size text, not as its first superscript.
+    if size > p.size && p.text.len() < 4 {
+        p.size = size
+        p.y = y
+    }
+    // Older TeX fonts draw an accent and then the letter under it.
+    if s.len <= 2 && !p.text.is_empty() {
+        let (keep, accent) = loose_accent(p.text.view_of())
+        if accent != 0 && x < p.x1 + size * 0.1 {
+            let whole = accented(accent, s)
+            if whole != 0 {
+                p.text.truncate(keep)
+                push_char(mut p.text, whole)
+                if end > p.x1 { p.x1 = end }
+                let n = p.marks.len()
+                if n > 0 && p.marks[n - 1].end > keep { p.marks[n - 1].end = p.text.len() }
+                return
+            }
+        }
+    }
+    let from = p.text.len()
+    p.text.push_bytes(s)
+    if !blank && end > p.x1 || from == 0 { p.x1 = end }
+    if look != 0 {
+        let n = p.marks.len()
+        if n > 0 && p.marks[n - 1].end + 1 >= from && p.marks[n - 1].style == look {
+            p.marks[n - 1].end = p.text.len()
+        } else {
+            p.marks.push(rreader.book.Mark { start: from, end: p.text.len(), style: look })
+        }
+    }
+}
+
+/// The accent a text ends in, standing by itself, and the length of the text without it.
+priv fn loose_accent(t: [u8]) -> (u64, u32) {
+    let n = t.len
+    if n >= 1 && t[n - 1] == '`' { return (n - 1, '`') }
+    if n < 2 { return (n, 0) }
+    let a = t[n - 2]
+    let b = t[n - 1]
+    if a == 0xC2 && b == 0xB4 { return (n - 2, 0xB4) }
+    if a == 0xC2 && b == 0xA8 { return (n - 2, 0xA8) }
+    if a == 0xCB && b == 0x9C { return (n - 2, 0x2DC) }
+    if a == 0xCB && b == 0x86 { return (n - 2, 0x2C6) }
+    (n, 0)
+}
+
+/// The letter `s` under `accent` as one character, or 0.
+priv fn accented(accent: u32, s: [u8]) -> u32 {
+    let c: u32 = if s.len == 2 && s[0] == 0xC4 && s[1] == 0xB1 { 'i' } else if s.len == 1 { s[0].to_u32() } else { 0 }
+    let up = c >= 'A' && c <= 'Z'
+    let low = if up { c + 32 } else { c }
+    let base: u32 = match low {
+        'a' => 0xE0
+        'e' => 0xE8
+        'i' => 0xEC
+        'o' => 0xF2
+        'u' => 0xF9
+        'n' => if accent == 0x2DC { 0xF1 } else { 0 }
+        _ => 0
+    }
+    if base == 0 { return 0 }
+    // Latin-1 keeps each vowel's accents in the order ` ´ ^ ~ ¨, with no ~ on e, i and u.
+    let tilde = low == 'a' || low == 'o'
+    let step: u32 = match accent {
+        '`' => 0
+        0xB4 => 1
+        0x2C6 => 2
+        0x2DC => if tilde { 3 } else if low == 'n' { 0 } else { 99 }
+        0xA8 => if tilde { 4 } else { 3 }
+        _ => 99
+    }
+    if step == 99 { return 0 }
+    base + step - if up { 32 } else { 0 }
+}
+
+/// Draws the string `s` and moves the text matrix past it.
+priv fn show(mut p: PdfPages, pen: Pen, mut tm: Mat, s: [u8]) {
+    if pen.font >= p.fonts.len() { return }
+    let wide = p.fonts[pen.font].wide
+    let style = p.fonts[pen.font].style
+    let glyph = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len {
+        let code = s[i].to_u32()
+        i += 1
+        if wide {
+            if i >= s.len { return }
+            code = (code << 8) | s[i].to_u32()
+            i += 1
+        }
+        let w = p.fonts[pen.font].width(code) * pen.size
+        let at = mul(Mat { a: pen.size * pen.stretch, d: pen.size, f: pen.rise }, mul(tm, pen.ctm))
+        let pace = (w + pen.spread + if !wide && code == ' ' { pen.word } else { 0.0 }) * pen.stretch
+        let after = mul(Mat { e: pace }, tm)
+        // Sideways text is a watermark or a margin label, not the book.
+        let upright = std.f64.abs(at.a) > std.f64.abs(at.b) * 4.0 && at.a > 0.0
+        if upright {
+            glyph.clear()
+            p.fonts[pen.font].text_into(code, mut glyph)
+            let end = mul(after, pen.ctm)
+            let size = std.f64.sqrt(at.c * at.c + at.d * at.d)
+            place(mut p, glyph.view_of(), at.e, end.e, at.f, size, style)
+        }
+        tm = after
+    }
+}
+
+priv fn font_slot(d: [u8], mut doc: pdf.Doc, mut p: PdfPages, res: Option<pdf.ObjId>, name: str) -> u64 {
+    let .Some(r) = res else { return 0xFFFF_FFFF }
+    let .Some(all) = entry(d, mut doc, r, "Font") else { return 0xFFFF_FFFF }
+    // Fonts are shared between pages by reference, so remember them by object number.
+    let num: u32 = 0
+    if pdf.dict_get(d, doc.arena, doc.objstm_pool.view_of(), all, name) is .Some(raw) {
+        if pdf.arena_get(doc.arena, raw) is .Ref { num: n, .. } { num = n }
+    }
+    if num != 0 && p.known.lookup(num) is .Some(slot) { return slot }
+    let .Some(id) = entry(d, mut doc, all, name) else { return 0xFFFF_FFFF }
+    let f = load_font(d, mut doc, id, p.glyphs)
+    p.fonts.push(move f)
+    if num != 0 { p.known.insert(num, p.fonts.len() - 1) }
+    p.fonts.len() - 1
+}
+
+pub fn PdfPages.read_page(mut p: PdfPages, d: [u8], mut doc: pdf.Doc, info: pdf.PageInfo, page: u64) {
+    p.page = page
+    let .Some(id) = (try pdf.get_obj(d, mut doc, info.obj_num)).ok() else { return }
+    let res: Option<pdf.ObjId> = .None
+    if info.inh_resources is .Some(r) { res = (try pdf.resolve_obj(d, mut doc, r)).ok() }
+    let .Some(c) = entry(d, mut doc, id, "Contents") else { return }
+    let src: Vec<u8> = []
+    if pdf.arena_get(doc.arena, c) is .Array { .. } {
+        for x in items(d, mut doc, c) {
+            src.append_copy(stream(d, doc, x))
+            src.push('\n')
+        }
+    } else {
+        src = stream(d, doc, c)
+    }
+    run(mut p, d, mut doc, src, res, Pen {}, 0)
+    p.end_line()
+}
+
+priv fn is_delimiter(c: u8) -> bool {
+    match c {
+        '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | '/' | '%' => true
+        _ => rreader.markup.is_space(c) || c == 0
+    }
+}
+
+priv fn run(mut p: PdfPages, d: [u8], mut doc: pdf.Doc, s: [u8], res: Option<pdf.ObjId>, start: Pen, depth: u64) {
+    let pen = start
+    let saved: Vec<Pen> = []
+    let tm = Mat {}
+    let row = Mat {}
+    let pool = std.bytes.Bytes.new()
+    let args: Vec<Operand> = []
+    let at: u64 = 0
+    while at < s.len {
+        let c = s[at]
+        if rreader.markup.is_space(c) || c == 0 || c == '[' || c == ']' || c == '{' || c == '}' || c == ')' {
+            at += 1
+            continue
+        }
+        if c == '%' {
+            while at < s.len && s[at] != '\n' && s[at] != '\r' { at += 1 }
+            continue
+        }
+        if c == '(' {
+            let a = pool.len()
+            at = literal(s, at + 1, mut pool)
+            args.push(.Str { a, b: pool.len() })
+            continue
+        }
+        if c == '<' {
+            if at + 1 < s.len && s[at + 1] == '<' { at += 2; continue }
+            let a = pool.len()
+            let half: u32 = 99
+            at += 1
+            while at < s.len && s[at] != '>' {
+                let h = hex_digit(s[at])
+                at += 1
+                if h > 15 { continue }
+                if half > 15 {
+                    half = h
+                } else {
+                    pool.push_byte(((half << 4) | h).to_u8())
+                    half = 99
+                }
+            }
+            if half <= 15 { pool.push_byte((half << 4).to_u8()) }
+            at += 1
+            args.push(.Str { a, b: pool.len() })
+            continue
+        }
+        if c == '>' { at += 1; continue }
+        let a = at
+        at += 1
+        while at < s.len && !is_delimiter(s[at]) { at += 1 }
+        let word = s[a..at]
+        if c == '/' {
+            let from = pool.len()
+            pool.push_bytes(word[1..])
+            args.push(.Name { a: from, b: pool.len() })
+            continue
+        }
+        if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
+            args.push(.Num(real(word)))
+            continue
+        }
+        // An operator. Its operands came before it.
+        match std.text.from_utf8_lossy(word) {
+            "q" => saved.push(pen)
+            "Q" => { if (try saved.pop()).ok() is .Some(x) { pen = x } }
+            "cm" => { pen.ctm = mul(matrix(args), pen.ctm) }
+            "BT" => {
+                tm = Mat {}
+                row = Mat {}
+            }
+            "Tc" => { pen.spread = num(args, 0) }
+            "Tw" => { pen.word = num(args, 0) }
+            "Tz" => { pen.stretch = num(args, 0) / 100.0 }
+            "TL" => { pen.leading = num(args, 0) }
+            "Ts" => { pen.rise = num(args, 0) }
+            "Tf" => {
+                pen.size = num(args, 1)
+                if args.len() > 0 && args[0] is .Name { a: x, b: y } {
+                    let name = pool.to_str_range(x, y) ?? ""
+                    pen.font = font_slot(d, mut doc, mut p, res, name)
+                }
+            }
+            "Td" | "TD" => {
+                if word[1] == 'D' { pen.leading = 0.0 - num(args, 1) }
+                row = mul(Mat { e: num(args, 0), f: num(args, 1) }, row)
+                tm = row
+            }
+            "Tm" => {
+                row = matrix(args)
+                tm = row
+            }
+            "T*" => {
+                row = mul(Mat { f: 0.0 - pen.leading }, row)
+                tm = row
+            }
+            "Tj" | "TJ" | "'" | "\"" => {
+                if word[0] == '\'' || word[0] == '"' {
+                    if word[0] == '"' {
+                        pen.word = num(args, 0)
+                        pen.spread = num(args, 1)
+                    }
+                    row = mul(Mat { f: 0.0 - pen.leading }, row)
+                    tm = row
+                }
+                for x in args {
+                    match x {
+                        .Str { a: u, b: v } => show(mut p, pen, mut tm, pool.view_range(u, v))
+                        .Num(n) => { if word[0] == 'T' { tm = mul(Mat { e: 0.0 - n / 1000.0 * pen.size * pen.stretch }, tm) } }
+                        _ => {}
+                    }
+                }
+            }
+            "Do" => {
+                if depth < 8 && args.len() > 0 && args[0] is .Name { a: x, b: y } {
+                    let name = pool.to_str_range(x, y) ?? ""
+                    form(mut p, d, mut doc, res, name, pen, depth)
+                }
+            }
+            "ID" => {
+                // Skip an inline picture's data.
+                while at + 3 < s.len && !(rreader.markup.is_space(s[at]) && s[at + 1] == 'E' && s[at + 2] == 'I' && is_delimiter(s[at + 3])) { at += 1 }
+                at = std.num.min(at + 3, s.len)
+            }
+            _ => {}
+        }
+        args.clear()
+        pool.clear()
+    }
+}
+
+/// Text often sits inside form XObjects, each with its own resources and matrix.
+priv fn form(mut p: PdfPages, d: [u8], mut doc: pdf.Doc, res: Option<pdf.ObjId>, name: str, pen: Pen, depth: u64) {
+    let .Some(r) = res else { return }
+    let .Some(all) = entry(d, mut doc, r, "XObject") else { return }
+    let .Some(x) = entry(d, mut doc, all, name) else { return }
+    let .Some(kind) = entry(d, mut doc, x, "Subtype") else { return }
+    if name_of(d, doc, kind) != "Form" { return }
+    let inner = pen
+    if entry(d, mut doc, x, "Matrix") is .Some(m) {
+        let v = items(d, mut doc, m)
+        if v.len() == 6 {
+            let t = Mat { a: number(d, doc, v[0]), b: number(d, doc, v[1]), c: number(d, doc, v[2]), d: number(d, doc, v[3]), e: number(d, doc, v[4]), f: number(d, doc, v[5]) }
+            inner.ctm = mul(t, pen.ctm)
+        }
+    }
+    let own = entry(d, mut doc, x, "Resources")
+    let src = stream(d, doc, x)
+    run(mut p, d, mut doc, src, if own is .Some(_) { own } else { res }, inner, depth + 1)
+}
+
+priv fn num(args: Vec<Operand>, i: u64) -> f64 {
+    if i < args.len() && args[i] is .Num(n) { n } else { 0.0 }
+}
+
+priv fn matrix(args: Vec<Operand>) -> Mat {
+    Mat { a: num(args, 0), b: num(args, 1), c: num(args, 2), d: num(args, 3), e: num(args, 4), f: num(args, 5) }
+}
+
+priv fn real(s: [u8]) -> f64 {
+    let v: f64 = 0.0
+    let unit: f64 = 1.0
+    let after = false
+    let minus = false
+    let zero: u8 = '0'
+    for c in s {
+        if c == '-' { minus = true }
+        if c == '.' { after = true }
+        if c >= '0' && c <= '9' {
+            let n = (c - zero).to_f64()
+            if after {
+                unit = unit / 10.0
+                v += n * unit
+            } else {
+                v = v * 10.0 + n
+            }
+        }
+    }
+    if minus { 0.0 - v } else { v }
+}
+
+/// Reads a `(string)` from just inside its bracket and returns the place after it.
+priv fn literal(s: [u8], from: u64, mut out: std.bytes.Bytes) -> u64 {
+    let at = from
+    let depth: u64 = 1
+    let zero: u8 = '0'
+    while at < s.len {
+        let c = s[at]
+        at += 1
+        if c == '\\' && at < s.len {
+            let e = s[at]
+            at += 1
+            match e {
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                'b' => out.push_byte(8)
+                'f' => out.push_byte(12)
+                '\n' => {}
+                '\r' => { if at < s.len && s[at] == '\n' { at += 1 } }
+                _ => {
+                    if e >= '0' && e <= '7' {
+                        let v = (e - zero).to_u32()
+                        let n: u64 = 1
+                        while n < 3 && at < s.len && s[at] >= '0' && s[at] <= '7' {
+                            v = v * 8 + (s[at] - zero).to_u32()
+                            at += 1
+                            n += 1
+                        }
+                        out.push_byte(v.to_u8())
+                    } else {
+                        out.push_byte(e)
+                    }
+                }
+            }
+            continue
+        }
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            depth -= 1
+            if depth == 0 { return at }
+        }
+        out.push_byte(c)
+    }
+    at
+}

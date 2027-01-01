@@ -1,0 +1,199 @@
+/// Turns HTML, as found in EPUB and MOBI files, into blocks.
+namespace rreader.web
+
+priv struct Frame {
+    tag: str
+    style: u8
+    kind: rreader.book.Kind
+    level: u8
+    hidden: bool
+    verse: bool
+    quote: bool
+}
+
+/// Pictures a page asks for, by the name its markup uses.
+pub struct Wanted {
+    pub block: u64
+    pub name: str
+}
+
+/// What reading a page leaves behind besides its blocks.
+pub struct Notes {
+    /// `file#id` and `file` to the block they name.
+    pub anchors: Map<str, u64> = Map.new()
+    /// MOBI byte offsets to the block that starts there, in order.
+    pub offsets: Vec<(u64, u64)> = []
+    pub wanted: Vec<Wanted> = []
+}
+
+priv fn is_block(tag: str) -> bool {
+    match tag {
+        "p" | "div" | "section" | "article" | "header" | "footer" | "aside" | "main" | "nav" => true
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" => true
+        "pre" | "table" | "tr" | "figure" | "figcaption" | "center" | "body" | "address" | "mbp:pagebreak" => true
+        _ => false
+    }
+}
+
+priv fn is_void(tag: str) -> bool {
+    match tag {
+        "br" | "hr" | "img" | "image" | "meta" | "link" | "input" | "col" | "wbr" | "mbp:pagebreak" => true
+        _ => false
+    }
+}
+
+priv fn sounds_like(list: str, a: str, b: str, c: str) -> bool {
+    let l = std.text.ascii_lower_str(list)
+    l.contains(a) || l.contains(b) || l.contains(c)
+}
+
+/// Reads one page into `b`. `file` is the page's own path, for links.
+pub fn read(mut b: rreader.book.Builder, src: [u8], file: str, sheet: rreader.css.Sheet, mut notes: Notes) {
+    b.flush()
+    if !file.is_empty() { notes.anchors.insert(file.clone(), b.here()) }
+    let stack: Vec<Frame> = []
+    let text = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let skip = ""
+    let pre: u64 = 0
+    let cells: u64 = 0
+    settle(mut b, stack)
+    loop {
+        let t = rreader.markup.next(src, at)
+        if t.kind is .End { break }
+        at = t.end
+        if t.kind is .Text {
+            if !skip.is_empty() { continue }
+            if stack.len() > 0 && stack[stack.len() - 1].hidden { continue }
+            if file.is_empty() && b.is_blank() { notes.offsets.push((t.start, b.here())) }
+            rreader.markup.text_into(src, t, mut text)
+            if pre > 0 { b.add(text.view_of()) } else { b.add_folded(text.view_of()) }
+            continue
+        }
+        let tag = t.name(src)
+        if !skip.is_empty() {
+            if t.kind is .Close && tag == skip { skip = "" }
+            continue
+        }
+        if t.opens() {
+            if t.kind is .Open && (tag == "script" || tag == "style" || tag == "head" || tag == "title" || tag == "svg:defs") {
+                skip = move tag
+                continue
+            }
+            let block = is_block(tag)
+            if block {
+                b.flush()
+                // HTML lets a paragraph go unclosed.
+                if tag == "p" { close(mut stack, "p") }
+                if tag == "li" && inside(stack, "li") && !inside_after(stack, "li", "ul", "ol") { close(mut stack, "li") }
+                settle(mut b, stack)
+            }
+            if t.attr(src, "id") is .Some(id) { notes.anchors.insert("$file#$id", b.here()) }
+            if tag == "a" && t.attr(src, "name") is .Some(id) { notes.anchors.insert("$file#$id", b.here()) }
+            if file.is_empty() && block { notes.offsets.push((t.start, b.here())) }
+            match tag {
+                "br" => b.line_break()
+                "hr" => b.rule()
+                "img" | "image" => {
+                    let from = t.attr(src, "src") ?? t.attr(src, "xlink:href") ?? t.attr(src, "href") ?? t.attr(src, "recindex") ?? ""
+                    if !from.is_empty() {
+                        b.flush()
+                        notes.wanted.push(Wanted { block: b.here(), name: move from })
+                        b.book.blocks.push(rreader.book.Block { kind: .Picture, picture: std.u64.MAX })
+                    }
+                }
+                "td" | "th" => {
+                    if cells > 0 && !b.is_blank() { b.add("\u{2003}") }
+                    cells += 1
+                }
+                "tr" => { cells = 0 }
+                _ => {}
+            }
+            if is_void(tag) || t.kind is .Empty { continue }
+            if tag == "pre" { pre += 1 }
+            let classes = t.attr(src, "class")
+            let look = sheet.look(tag, classes, t.attr(src, "style"))
+            if t.attr(src, "align") is .Some(al) { if al == "center" { look.center = true } }
+            if t.attr(src, "hidden") is .Some(_) { look.hidden = true }
+            let f = if stack.len() > 0 { stack[stack.len() - 1].clone() } else { Frame { tag: "", style: 0, kind: .Para, level: 0, hidden: false, verse: false, quote: false } }
+            f.tag = tag.clone()
+            match tag {
+                "i" | "em" | "cite" | "dfn" | "var" => { f.style |= rreader.book.ITALIC }
+                "b" | "strong" => { f.style |= rreader.book.BOLD }
+                "sup" => { f.style |= rreader.book.SUPER }
+                "code" | "tt" | "kbd" | "samp" | "pre" => { f.style |= rreader.book.MONO }
+                _ => {}
+            }
+            f.style = (f.style & ~look.off) | look.on
+            f.hidden = f.hidden || look.hidden
+            if block {
+                let cls = classes ?? ""
+                if sounds_like(cls, "poem", "verse", "stanza") || sounds_like(cls, "poesia", "verso", "estrofa") { f.verse = true }
+                if tag == "blockquote" || sounds_like(cls, "epigraph", "blockquote", "extract") { f.quote = true }
+                if tag.len() == 2 && tag.byte(0) == 'h' && tag != "hr" {
+                    let digit: u8 = '0'
+                    f.kind = .Heading
+                    f.level = tag.byte(1) - digit
+                    f.style &= ~rreader.book.BOLD
+                } else if tag == "pre" {
+                    f.kind = .Pre
+                } else if tag == "li" {
+                    f.kind = .Item
+                } else if !(f.kind is .Heading | .Pre) {
+                    f.kind = if f.verse { rreader.book.Kind.Verse } else if look.center || tag == "center" { rreader.book.Kind.Center } else if f.quote { rreader.book.Kind.Quote } else if f.kind is .Center | .Item { f.kind } else { rreader.book.Kind.Para }
+                }
+            }
+            if block && look.gap { b.space = true }
+            stack.push(move f)
+            settle(mut b, stack)
+        } else {
+            if tag == "pre" && pre > 0 { pre -= 1 }
+            if is_block(tag) { b.flush() }
+            if tag != "br" { close(mut stack, tag) }
+            settle(mut b, stack)
+        }
+    }
+    b.flush()
+}
+
+priv fn inside(stack: Vec<Frame>, tag: str) -> bool {
+    for f in stack { if f.tag == tag { return true } }
+    false
+}
+
+/// Whether a list was opened after the last open `tag`.
+priv fn inside_after(stack: Vec<Frame>, tag: str, x: str, y: str) -> bool {
+    let seen = false
+    for f in stack {
+        if f.tag == tag { seen = false }
+        if f.tag == x || f.tag == y { seen = true }
+    }
+    seen
+}
+
+/// Closes the innermost `tag` and everything left open inside it.
+priv fn close(mut stack: Vec<Frame>, tag: str) {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if stack[i].tag == tag {
+            stack.truncate(i)
+            return
+        }
+    }
+}
+
+/// Sets the builder to what the open tags ask for.
+priv fn settle(mut b: rreader.book.Builder, stack: Vec<Frame>) {
+    let n = stack.len()
+    b.style = if n > 0 { stack[n - 1].style } else { 0 }
+    b.kind = if n > 0 { stack[n - 1].kind } else { rreader.book.Kind.Para }
+    b.level = if n > 0 { stack[n - 1].level } else { 0 }
+}
+
+/// Removes the places of pictures that never turned up.
+pub fn drop_missing(mut b: rreader.book.Builder) {
+    for x in mut b.book.blocks {
+        if x.kind is .Picture && x.picture == std.u64.MAX { x.kind = .Rule }
+    }
+}

@@ -1,0 +1,104 @@
+/// Finds words in a book, without regard to case or accents.
+namespace rreader.search
+
+pub struct Hit {
+    pub place: rreader.book.Place
+    pub end: u64
+    /// The words around the match, and where in them it sits.
+    pub before: str
+    pub found: str
+    pub after: str
+}
+
+pub const MOST: u64 = 300
+
+/// Lower case without accents: what two spellings of a word share.
+priv fn base_of(u: u32) -> u32 {
+    if u >= 'A' && u <= 'Z' { return u + 32 }
+    if u < 0xC0 { return u }
+    let v = if u >= 0xC0 && u <= 0xDE && u != 0xD7 { u + 32 } else { u }
+    if v >= 0xE0 && v <= 0xE5 { return 'a' }
+    if v == 0xE7 { return 'c' }
+    if v >= 0xE8 && v <= 0xEB { return 'e' }
+    if v >= 0xEC && v <= 0xEF { return 'i' }
+    if v == 0xF1 { return 'n' }
+    if v >= 0xF2 && v <= 0xF6 { return 'o' }
+    if v >= 0xF9 && v <= 0xFC { return 'u' }
+    if u == 0x2019 { return '\'' }
+    if u == 0x201C || u == 0x201D { return '"' }
+    v
+}
+
+/// Folds `s` into `out`, noting where in `s` each folded character starts.
+priv fn fold(s: str, mut out: Vec<u32>, mut at: Vec<u64>) {
+    out.clear()
+    at.clear()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 0x80 {
+            out.push(base_of(if c == '\n' { ' ' } else { c.to_u32() }))
+            at.push(i)
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            let u: u32 = d.c
+            out.push(base_of(u))
+            at.push(i)
+            i += d.len
+        }
+    }
+    at.push(s.len())
+}
+
+pub fn find(book: rreader.book.Book, query: str) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let q: Vec<u32> = []
+    let qa: Vec<u64> = []
+    fold(rreader.book.one_line(query), mut q, mut qa)
+    if q.len() < 2 { return move hits }
+    let t: Vec<u32> = []
+    let at: Vec<u64> = []
+    for b in 0..book.blocks.len() {
+        fold(book.blocks[b].text, mut t, mut at)
+        if t.len() < q.len() { continue }
+        let i: u64 = 0
+        while i + q.len() <= t.len() {
+            let k: u64 = 0
+            while k < q.len() && t[i + k] == q[k] { k += 1 }
+            if k < q.len() {
+                i += 1
+                continue
+            }
+            let a = at[i]
+            let z = at[i + q.len()]
+            let from = if i > 24 { at[word_start(t, i - 24, i)] } else { 0 }
+            let far = std.num.min(i + q.len() + 60, t.len())
+            if far < t.len() { while far > i + q.len() && t[far] != ' ' { far -= 1 } }
+            let to = at[far]
+            let text = book.blocks[b].text
+            hits.push(Hit {
+                place: rreader.book.Place { block: b, at: a }
+                end: z
+                before: if from > 0 { "…${flat(text[from..a])}" } else { flat(text[from..a]) }
+                found: text[a..z].clone()
+                after: if far < t.len() { "${rreader.search.flat(text[z..to])}…" } else { rreader.search.flat(text[z..to]) }
+            })
+            if hits.len() >= MOST { return move hits }
+            i += q.len()
+        }
+    }
+    move hits
+}
+
+priv fn word_start(t: Vec<u32>, from: u64, to: u64) -> u64 {
+    for i in from..to { if t[i] == ' ' { return i + 1 } }
+    from
+}
+
+/// Line breaks as spaces.
+pub fn flat(s: str) -> str {
+    let out = std.bytes.of_str(s)
+    for c in mut out { if c == '\n' { c = ' ' } }
+    std.text.from_utf8_lossy(out)
+}

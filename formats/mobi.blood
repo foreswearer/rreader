@@ -1,0 +1,558 @@
+/// MOBI, PRC, AZW and AZW3 (KF8): HTML cut into compressed records inside a Palm database.
+namespace rreader.formats
+
+priv const NONE: u64 = 0xFFFF_FFFF
+
+priv fn be16(d: [u8], at: u64) -> u64 {
+    if at + 2 > d.len { return 0 }
+    (d[at].to_u64() << 8) | d[at + 1].to_u64()
+}
+
+priv fn be32(d: [u8], at: u64) -> u64 { (be16(d, at) << 16) | be16(d, at + 2) }
+
+/// Where record `i` starts and ends.
+priv fn record_at(d: [u8], i: u64) -> (u64, u64) {
+    let n = be16(d, 76)
+    if i >= n { return (0, 0) }
+    let a = be32(d, 78 + i * 8)
+    let b = if i + 1 < n { be32(d, 78 + (i + 1) * 8) } else { d.len }
+    if a > b || b > d.len { return (0, 0) }
+    (a, b)
+}
+
+priv fn record(d: [u8], i: u64) -> [u8] from { d } {
+    let (a, b) = record_at(d, i)
+    d[a..b]
+}
+
+pub fn read_mobi(d: [u8]) -> rreader.book.Book fails { rreader.book.Unreadable } {
+    let head = record(d, 0)
+    if head.len < 16 { fail rreader.book.Unreadable { why: "This Kindle file is damaged." } }
+    if be16(head, 12) != 0 { fail rreader.book.Unreadable { why: "This Kindle book is protected by DRM, so only Amazon's apps can open it." } }
+    let mobi = rreader.markup.starts(head, 16, "MOBI")
+    let size = if mobi { be32(head, 20) } else { 0 }
+    // Header fields past the header's own length do not exist in older files.
+    let known = if mobi { size + 16 } else { 0 }
+    let utf8 = mobi && be32(head, 28) == 65001
+    let kf8 = mobi && be32(head, 36) == 8
+    let raw = mobi_text(d, head, if size + 16 >= 244 { be16(head, 242) } else { 0 })?
+
+    let b = rreader.book.Builder.new()
+    b.book.format = if kf8 { "AZW3" } else { "MOBI" }
+    if mobi {
+        let at = be32(head, 84)
+        let len = be32(head, 88)
+        if at + len <= head.len && len < 1000 { b.book.title = mobi_str(head[at..(at + len)], utf8) }
+        mobi_meta(head, 16 + size, utf8, mut b.book)
+    }
+
+    // KF8 keeps its style sheets after the text, in flows of their own.
+    let sheet = rreader.css.Sheet {}
+    let end = raw.len()
+    if kf8 {
+        let flows = record(d, header(head, known, 192))
+        if rreader.markup.starts(flows, 0, "FDST") {
+            for i in 0..std.num.min(be32(flows, 8), 500) {
+                let a = be32(flows, 12 + i * 8)
+                let z = be32(flows, 16 + i * 8)
+                if z > raw.len() || a > z { continue }
+                if i == 0 {
+                    end = z
+                } else {
+                    let flow = raw.view_of()[a..z]
+                    let css = std.text.from_utf8_lossy(flow)
+                    if !css.trim().starts_with("<") { sheet.add(css) }
+                }
+            }
+        }
+    }
+
+    // The cover is named in the metadata, not in the text.
+    let cover = exth_number(head, 16 + size, 201)
+    if cover < NONE && header(head, known, 108) < NONE {
+        let bytes = record(d, header(head, known, 108) + cover)
+        if bytes.len > 16 { b.picture(bytes.to_vec()) }
+    }
+
+    let notes = rreader.web.Notes {}
+    let body = raw.view_of()[0..end]
+    let text = if utf8 { body.to_vec() } else { from_cp1252(body) }
+    rreader.web.read(mut b, text, "", sheet, mut notes)
+    mobi_pictures(mut b, d, header(head, known, 108), notes)
+
+    let frags = if kf8 { kf8_fragments(d, header(head, known, 252), header(head, known, 248)) } else { [] }
+    let list = mobi_index(d, header(head, known, 244), utf8)
+    for e in list {
+        let at = if kf8 && e.part < frags.len() { frags[e.part] + e.at } else { e.at }
+        let real = decoded_at(body, utf8, at)
+        b.book.index.push(rreader.book.Entry { title: e.title.clone(), depth: e.depth, block: block_from(notes.offsets, real) })
+    }
+    if b.book.index.is_empty() { b.book.index = filepos_index(body, text, utf8, notes) }
+    b.finish()
+}
+
+priv fn header(head: [u8], known: u64, at: u64) -> u64 { if at + 4 <= known { be32(head, at) } else { NONE } }
+
+/// Where byte `at` of the stored text lands once the text is UTF-8.
+priv fn decoded_at(raw: [u8], utf8: bool, at: u64) -> u64 { if utf8 { at } else { at + widening(raw, at) } }
+
+priv fn mobi_str(s: [u8], utf8: bool) -> str {
+    if utf8 { return std.text.from_utf8_lossy(s) }
+    std.text.from_utf8_lossy(from_cp1252(s))
+}
+
+/// Title and author from the EXTH block.
+priv fn mobi_meta(head: [u8], at: u64, utf8: bool, mut book: rreader.book.Book) {
+    if !rreader.markup.starts(head, at, "EXTH") { return }
+    let n = be32(head, at + 8)
+    let p = at + 12
+    for _ in 0..std.num.min(n, 1000) {
+        let kind = be32(head, p)
+        let len = be32(head, p + 4)
+        if len < 8 || p + len > head.len { break }
+        let value = html.decode_entities(mobi_str(head[(p + 8)..(p + len)], utf8))
+        if kind == 100 {
+            if !book.author.is_empty() { book.author.push(", ") }
+            book.author.push(value)
+        }
+        if kind == 503 { book.title = move value }
+        p += len
+    }
+}
+
+priv fn exth_number(head: [u8], at: u64, want: u64) -> u64 {
+    if !rreader.markup.starts(head, at, "EXTH") { return NONE }
+    let p = at + 12
+    for _ in 0..std.num.min(be32(head, at + 8), 1000) {
+        let len = be32(head, p + 4)
+        if len < 8 || p + len > head.len { break }
+        if be32(head, p) == want && len == 12 { return be32(head, p + 8) }
+        p += len
+    }
+    NONE
+}
+
+/// How many bytes longer the first `upto` bytes of Windows-1252 text become in UTF-8.
+priv fn widening(raw: [u8], upto: u64) -> u64 {
+    let n: u64 = 0
+    let lone = std.bytes.Bytes.new()
+    for i in 0..std.num.min(upto, raw.len) {
+        if raw[i] >= 0x80 {
+            lone.clear()
+            push_char(mut lone, if raw[i] < 0xA0 { CP1252[raw[i].to_u64() - 0x80] } else { raw[i].to_u32() })
+            n += lone.len() - 1
+        }
+    }
+    n
+}
+
+/// The block holding the first text at or after byte `at`.
+priv fn block_from(offsets: Vec<(u64, u64)>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = offsets.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if offsets[mid].0 < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < offsets.len() { offsets[lo].1 } else if lo > 0 { offsets[lo - 1].1 } else { 0 }
+}
+
+// Text records
+
+priv fn mobi_text(d: [u8], head: [u8], extra: u64) -> Vec<u8> fails { rreader.book.Unreadable } {
+    let how = be16(head, 0)
+    let count = be16(head, 8)
+    let out = std.bytes.Bytes.with_capacity(std.num.min(be32(head, 4), 67_108_864))
+    let huff = Huff {}
+    if how == 17480 { huff = load_huff(d, be32(head, 112), be32(head, 116))? }
+    for i in 1..(count + 1) {
+        let rec = record(d, i)
+        let body = rec[0..untrailed(rec, extra)]
+        match how {
+            1 => out.push_bytes(body)
+            2 => unpack_palm(body, mut out)
+            17480 => unpack_huff(mut huff, body, mut out, 0)
+            _ => fail rreader.book.Unreadable { why: "This Kindle file uses a compression this app does not know." }
+        }
+    }
+    out.into_vec()
+}
+
+/// A record's length without the extra entries `flags` says it ends with.
+priv fn untrailed(rec: [u8], flags: u64) -> u64 {
+    let n = rec.len
+    for bit in 1..16u64 {
+        if (flags >> (16 - bit)) & 1 == 0 { continue }
+        let size: u64 = 0
+        let shift: u64 = 0
+        let p = n
+        while p > 0 && shift < 28 {
+            p -= 1
+            size |= (rec[p].to_u64() & 0x7F) << shift
+            shift += 7
+            if rec[p] & 0x80 != 0 { break }
+        }
+        n = if size <= n { n - size } else { 0 }
+    }
+    if flags & 1 != 0 && n > 0 {
+        let size = (rec[n - 1].to_u64() & 3) + 1
+        n = if size <= n { n - size } else { 0 }
+    }
+    n
+}
+
+/// PalmDOC's LZ77. Distances reach back only within the record.
+pub fn unpack_palm(s: [u8], mut out: std.bytes.Bytes) {
+    let base = out.len()
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        i += 1
+        if c == 0 || (c >= 9 && c < 0x80) {
+            out.push_byte(c)
+        } else if c < 9 {
+            let n = std.num.min(c.to_u64(), s.len - i)
+            out.push_bytes(s[i..(i + n)])
+            i += n
+        } else if c >= 0xC0 {
+            out.push_byte(' ')
+            out.push_byte(c ^ 0x80)
+        } else {
+            if i >= s.len { return }
+            let pair = ((c.to_u64() << 8) | s[i].to_u64()) & 0x3FFF
+            i += 1
+            let back = pair >> 3
+            let n = (pair & 7) + 3
+            if back == 0 || back > out.len() - base { continue }
+            for _ in 0..n {
+                let x = out.view_of()[out.len() - back]
+                out.push_byte(x)
+            }
+        }
+    }
+}
+
+/// The HUFF and CDIC records: a code table, and the phrases its codes stand for.
+pub struct Huff {
+    /// By a code's first byte: its length, whether that settles it, and the top code of that length.
+    priv fast: Vec<(u64, bool, u64)> = []
+    priv low: Vec<u64> = []
+    priv high: Vec<u64> = []
+    priv phrases: Vec<(Vec<u8>, bool)> = []
+}
+
+priv fn load_huff(d: [u8], first: u64, count: u64) -> Huff fails { rreader.book.Unreadable } {
+    let h = record(d, first)
+    if !rreader.markup.starts(h, 0, "HUFF") { fail rreader.book.Unreadable { why: "This Kindle file's compression table is damaged." } }
+    let out = Huff {}
+    let a = be32(h, 8)
+    for i in 0..256u64 {
+        let v = be32(h, a + i * 4)
+        let len = v & 0x1F
+        let top = if len == 0 { 0 } else { (((v >> 8) + 1) << (32 - len)) - 1 }
+        out.fast.push((len, v & 0x80 != 0, top))
+    }
+    let b = be32(h, 12)
+    out.low.push(0)
+    out.high.push(0)
+    for i in 0..32u64 {
+        let len = i + 1
+        out.low.push(be32(h, b + i * 8) << (32 - len))
+        out.high.push(((be32(h, b + i * 8 + 4) + 1) << (32 - len)) - 1)
+    }
+    for r in 1..std.num.max(count, 1) {
+        let c = record(d, first + r)
+        if !rreader.markup.starts(c, 0, "CDIC") { continue }
+        let total = be32(c, 8)
+        let bits = std.num.min(be32(c, 12), 16)
+        let left = if total > out.phrases.len() { total - out.phrases.len() } else { 0 }
+        let one: u64 = 1
+        for i in 0..std.num.min(one << bits, left) {
+            let at = 16 + be16(c, 16 + i * 2)
+            let len = be16(c, at)
+            let z = std.num.min(at + 2 + (len & 0x7FFF), c.len)
+            out.phrases.push((if at + 2 <= z { c[(at + 2)..z].to_vec() } else { [] }, len & 0x8000 != 0))
+        }
+    }
+    move out
+}
+
+priv fn unpack_huff(mut h: Huff, s: [u8], mut out: std.bytes.Bytes, depth: u64) {
+    if depth > 24 { return }
+    let bits = s.len * 8
+    let at: u64 = 0
+    while at < bits {
+        // The next 32 bits, with zeros past the end.
+        let byte = at / 8
+        let word: u64 = 0
+        for k in 0..5u64 { word = (word << 8) | if byte + k < s.len { s[byte + k].to_u64() } else { 0 } }
+        let code = (word >> (8 - at % 8)) & 0xFFFF_FFFF
+        let (len, settled, top) = h.fast[code >> 24]
+        if !settled {
+            while len < 32 && code < h.low[len] { len += 1 }
+            top = h.high[len]
+        }
+        if len == 0 { return }
+        at += len
+        if at > bits || top < code { return }
+        let i = (top - code) >> (32 - len)
+        if i >= h.phrases.len() { return }
+        if !h.phrases[i].1 {
+            // A phrase may itself be packed. Unpack it once.
+            let packed = std.mem.replace(mut h.phrases[i].0, [])
+            h.phrases[i].1 = true
+            let plain = std.bytes.Bytes.new()
+            unpack_huff(mut h, packed, mut plain, depth + 1)
+            h.phrases[i].0 = plain.into_vec()
+        }
+        out.push_bytes(h.phrases[i].0.view_of())
+    }
+}
+
+// Index tables
+
+@derive(Copy)
+priv struct IndexTag {
+    tag: u64
+    per: u64
+    mask: u64
+    end: bool
+}
+
+/// One row of an INDX table: its key, and the values stored under each tag.
+pub struct IndexRow {
+    pub key: str
+    pub values: Vec<(u64, u64)> = []
+}
+
+pub fn IndexRow.value(r: IndexRow, tag: u64, nth: u64 = 0) -> Option<u64> {
+    let seen: u64 = 0
+    for v in r.values {
+        if v.0 == tag {
+            if seen == nth { return .Some(v.1) }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// A number stored seven bits at a time, and the offset after it.
+priv fn varint(d: [u8], at: u64, end: u64) -> (u64, u64) {
+    let v: u64 = 0
+    let i = at
+    while i < end && i < at + 5 {
+        v = (v << 7) | (d[i].to_u64() & 0x7F)
+        i += 1
+        if d[i - 1] & 0x80 != 0 { break }
+    }
+    (v, i)
+}
+
+/// Every row of the table whose header is record `first`, and the record after its last one.
+priv fn index_rows(d: [u8], first: u64) -> (Vec<IndexRow>, u64) {
+    let rows: Vec<IndexRow> = []
+    if first >= NONE { return (move rows, 0) }
+    let head = record(d, first)
+    if !rreader.markup.starts(head, 0, "INDX") { return (move rows, 0) }
+    let count = be32(head, 24)
+    let at = be32(head, 4)
+    if !rreader.markup.starts(head, at, "TAGX") { return (move rows, 0) }
+    let tags: Vec<IndexTag> = []
+    let stop = at + be32(head, at + 4)
+    let controls = be32(head, at + 8)
+    let p = at + 12
+    while p + 4 <= std.num.min(stop, head.len) {
+        tags.push(IndexTag { tag: head[p].to_u64(), per: head[p + 1].to_u64(), mask: head[p + 2].to_u64(), end: head[p + 3] == 1 })
+        p += 4
+    }
+    for r in 1..(std.num.min(count, 10_000) + 1) {
+        let rec = record(d, first + r)
+        if !rreader.markup.starts(rec, 0, "INDX") { continue }
+        let idxt = be32(rec, 20)
+        let n = be32(rec, 24)
+        for i in 0..std.num.min(n, 65_536) {
+            let a = be16(rec, idxt + 4 + i * 2)
+            let z = if i + 1 < n { be16(rec, idxt + 6 + i * 2) } else { idxt }
+            if a >= z || z > rec.len { continue }
+            rows.push(index_row(rec, a, z, tags, controls))
+        }
+    }
+    (move rows, first + count + 1)
+}
+
+priv fn index_row(rec: [u8], a: u64, z: u64, tags: Vec<IndexTag>, controls: u64) -> IndexRow {
+    let klen = rec[a].to_u64()
+    let kend = std.num.min(a + 1 + klen, z)
+    let out = IndexRow { key: std.text.from_utf8_lossy(rec[(a + 1)..kend]) }
+    let control = kend
+    let p = kend + controls
+    if p > z { return move out }
+    // What is present comes first, then all the values.
+    let plan: Vec<(u64, u64, u64)> = []
+    for t in tags {
+        if t.end {
+            control += 1
+            continue
+        }
+        if control >= z { break }
+        let v = rec[control].to_u64() & t.mask
+        if v == 0 { continue }
+        if v == t.mask && t.mask.popcount() > 1 {
+            let (size, next) = varint(rec, p, z)
+            p = next
+            plan.push((t.tag, 0, size))
+        } else {
+            let m = t.mask
+            while m & 1 == 0 {
+                m >>= 1
+                v >>= 1
+            }
+            plan.push((t.tag, v * t.per, 0))
+        }
+    }
+    for x in plan {
+        if x.1 > 0 {
+            for _ in 0..x.1 {
+                let (v, next) = varint(rec, p, z)
+                p = next
+                out.values.push((x.0, v))
+            }
+        } else {
+            let stop = std.num.min(p + x.2, z)
+            while p < stop {
+                let (v, next) = varint(rec, p, stop)
+                p = next
+                out.values.push((x.0, v))
+            }
+        }
+    }
+    move out
+}
+
+priv struct Mark6 {
+    title: str
+    depth: u8
+    /// The KF8 fragment `at` counts from.
+    part: u64
+    at: u64
+}
+
+/// The book's own index (NCX).
+priv fn mobi_index(d: [u8], first: u64, utf8: bool) -> Vec<Mark6> {
+    let out: Vec<Mark6> = []
+    let (rows, names) = index_rows(d, first)
+    for r in rows {
+        let label = r.value(3) ?? NONE
+        if label == NONE { continue }
+        let rec = record(d, names + (label >> 16))
+        let at = label & 0xFFFF
+        if at >= rec.len { continue }
+        let (len, from) = varint(rec, at, rec.len)
+        if from + len > rec.len { continue }
+        let title = rreader.book.one_line(html.decode_entities(mobi_str(rec[from..(from + len)], utf8)))
+        let depth = std.num.min(r.value(4) ?? 0, 6).to_u8()
+        if r.value(6) is .Some(f) {
+            out.push(Mark6 { title: move title, depth, part: f, at: r.value(6, 1) ?? 0 })
+        } else {
+            out.push(Mark6 { title: move title, depth, part: NONE, at: r.value(1) ?? 0 })
+        }
+    }
+    // Rows are stored level by level; readers expect reading order.
+    if !out.is_empty() && out[0].part == NONE { out.sort_by { a, b => a.at.cmp(b.at) } }
+    if !out.is_empty() && out[0].part != NONE {
+        out.sort_by { a, b => if a.part == b.part { a.at.cmp(b.at) } else { a.part.cmp(b.part) } }
+    }
+    move out
+}
+
+/// Where each KF8 fragment starts in the raw text. Every skeleton is followed by its fragments.
+priv fn kf8_fragments(d: [u8], skeletons: u64, fragments: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (bones, _) = index_rows(d, skeletons)
+    let (parts, _) = index_rows(d, fragments)
+    let next: u64 = 0
+    for s in bones {
+        let at = (s.value(6, 0) ?? 0) + (s.value(6, 1) ?? 0)
+        for _ in 0..(s.value(1) ?? 0) {
+            if next >= parts.len() { return move out }
+            out.push(at)
+            at += parts[next].value(6, 1) ?? 0
+            next += 1
+        }
+    }
+    move out
+}
+
+/// Without an NCX, the printed contents page the guide points to, with its `filepos` links.
+priv fn filepos_index(raw: [u8], text: [u8], utf8: bool, notes: rreader.web.Notes) -> Vec<rreader.book.Entry> {
+    let out: Vec<rreader.book.Entry> = []
+    let at: u64 = 0
+    let toc: u64 = NONE
+    loop {
+        let t = rreader.markup.next(text, at)
+        if t.kind is .End { break }
+        at = t.end
+        if t.opens() && t.name(text) == "reference" && std.text.ascii_lower_str(t.attr(text, "type") ?? "") == "toc" {
+            toc = decoded_at(raw, utf8, std.num.parse_u64(t.attr(text, "filepos") ?? "") ?? NONE)
+        }
+    }
+    if toc >= text.len { return move out }
+    at = toc
+    let quiet: u64 = 0
+    loop {
+        let t = rreader.markup.next(text, at)
+        // The list is over after a long stretch without a link.
+        if t.kind is .End || quiet > 1500 { break }
+        at = t.end
+        if t.kind is .Text {
+            quiet += t.end - t.start
+            continue
+        }
+        if t.kind is .Open && t.name(text) == "a" && t.attr(text, "filepos") is .Some(pos) {
+            let end = std.bytes.find(text, at, text.len, "</a")
+            let to = decoded_at(raw, utf8, std.num.parse_u64(pos) ?? 0)
+            out.push(rreader.book.Entry { title: rreader.markup.plain(text[at..end]), block: block_from(notes.offsets, to) })
+            at = end
+            quiet = 0
+        }
+    }
+    move out
+}
+
+priv fn mobi_pictures(mut b: rreader.book.Builder, d: [u8], first: u64, notes: rreader.web.Notes) {
+    let have: Map<u64, u64> = Map.new()
+    for w in notes.wanted {
+        let n = picture_number(w.name)
+        if n == 0 || first >= NONE { continue }
+        let slot = have.lookup(n) ?? std.u64.MAX
+        if slot == std.u64.MAX {
+            let bytes = record(d, first + n - 1)
+            if bytes.len < 16 { continue }
+            slot = b.book.pictures.len()
+            b.book.pictures.push(bytes.to_vec())
+            have.insert(n, slot)
+        }
+        b.book.blocks[w.block].picture = slot
+    }
+    rreader.web.drop_missing(mut b)
+}
+
+/// `00012` in old files; `kindle:embed:000C?mime=image/jpeg`, in base 32, in KF8.
+priv fn picture_number(name: str) -> u64 {
+    if !name.starts_with("kindle:embed:") { return std.num.parse_u64(name) ?? 0 }
+    let n: u64 = 0
+    for i in 13..name.len() {
+        let c = std.text.ascii_upper(name.byte(i))
+        if c >= '0' && c <= '9' {
+            let zero: u8 = '0'
+            n = n * 32 + (c - zero).to_u64()
+        } else if c >= 'A' && c <= 'V' {
+            let ten: u8 = 'A'
+            n = n * 32 + (c - ten).to_u64() + 10
+        } else {
+            break
+        }
+        if n > 1_000_000 { return 0 }
+    }
+    n
+}

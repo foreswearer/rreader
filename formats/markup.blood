@@ -1,0 +1,158 @@
+/// A forgiving tag scanner for HTML, XHTML and the XML inside .docx files. Real books are full of
+/// unclosed tags and stray ampersands, so nothing here ever fails.
+namespace rreader.markup
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Open, Close, Empty, End }
+
+/// A piece of markup, as offsets into the source.
+@derive(Copy)
+pub struct Tag {
+    pub kind: Kind
+    pub start: u64
+    pub end: u64
+    pub name_a: u64 = 0
+    pub name_b: u64 = 0
+}
+
+/// The piece that starts at `at`. Comments, declarations and processing instructions are skipped.
+pub fn next(s: [u8], at: u64) -> Tag {
+    let i = at
+    loop {
+        if i >= s.len { return Tag { kind: .End, start: s.len, end: s.len } }
+        if s[i] != '<' || !opens_tag(s, i) {
+            let j = i + 1
+            while j < s.len && !(s[j] == '<' && opens_tag(s, j)) { j = std.bytes.find_byte(s, j + 1, s.len, '<') }
+            return Tag { kind: .Text, start: i, end: j }
+        }
+        if s[i + 1] == '!' || s[i + 1] == '?' {
+            if starts(s, i, "<!--") {
+                let e = std.bytes.find(s, i + 4, s.len, "-->")
+                i = std.num.min(e + 3, s.len)
+            } else if starts(s, i, "<![CDATA[") {
+                let e = std.bytes.find(s, i + 9, s.len, "]]>")
+                return Tag { kind: .Text, start: i + 9, end: e }
+            } else {
+                i = std.num.min(std.bytes.find_byte(s, i, s.len, '>') + 1, s.len)
+            }
+            continue
+        }
+        let close = s[i + 1] == '/'
+        let a = if close { i + 2 } else { i + 1 }
+        let b = a
+        while b < s.len && !is_space(s[b]) && s[b] != '>' && s[b] != '/' { b += 1 }
+        // The end of the tag is the first > outside quotes.
+        let e = b
+        let q: u8 = 0
+        while e < s.len {
+            let c = s[e]
+            if q != 0 {
+                if c == q { q = 0 }
+            } else if c == '"' || c == '\'' {
+                q = c
+            } else if c == '>' {
+                break
+            }
+            e += 1
+        }
+        let empty = !close && e > b && e <= s.len && s[e - 1] == '/'
+        let kind = if close { Kind.Close } else if empty { Kind.Empty } else { Kind.Open }
+        return Tag { kind, start: i, end: std.num.min(e + 1, s.len), name_a: a, name_b: b }
+    }
+}
+
+priv fn opens_tag(s: [u8], i: u64) -> bool {
+    if i + 1 >= s.len { return false }
+    let c = s[i + 1]
+    c == '/' || c == '!' || c == '?' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+pub fn starts(s: [u8], at: u64, lit: [u8]) -> bool {
+    at + lit.len <= s.len && s[at..(at + lit.len)].eq(lit)
+}
+
+/// The tag's name in lower case.
+pub fn Tag.name(t: Tag, s: [u8]) -> str {
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(s[t.name_a..t.name_b]))
+}
+
+/// Whether the tag's name is exactly `lit`.
+pub fn Tag.is(t: Tag, s: [u8], lit: [u8]) -> bool { s[t.name_a..t.name_b].eq(lit) }
+
+pub fn Tag.opens(t: Tag) -> bool { t.kind is .Open | .Empty }
+
+/// An attribute's value with its entities decoded. Names match without regard to case.
+pub fn Tag.attr(t: Tag, s: [u8], name: [u8]) -> Option<str> {
+    let i = t.name_b
+    let end = t.end
+    while i < end {
+        while i < end && (is_space(s[i]) || s[i] == '/' || s[i] == '>') { i += 1 }
+        let a = i
+        while i < end && !is_space(s[i]) && s[i] != '=' && s[i] != '>' { i += 1 }
+        let b = i
+        while i < end && is_space(s[i]) { i += 1 }
+        if b == a { i += 1; continue }
+        if i >= end || s[i] != '=' { continue }
+        i += 1
+        while i < end && is_space(s[i]) { i += 1 }
+        let va = i
+        let vb = i
+        if i < end && (s[i] == '"' || s[i] == '\'') {
+            let q = s[i]
+            va = i + 1
+            i += 1
+            while i < end && s[i] != q { i += 1 }
+            vb = i
+            i += 1
+        } else {
+            while i < end && !is_space(s[i]) && s[i] != '>' { i += 1 }
+            vb = i
+        }
+        if same_name(s[a..b], name) { return .Some(html.decode_entities_in(std.text.from_utf8_lossy(s[va..vb]), .Attribute)) }
+    }
+    .None
+}
+
+priv fn same_name(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+/// Text between tags with its entities decoded.
+pub fn text_into(s: [u8], t: Tag, mut out: std.bytes.Bytes) {
+    out.clear()
+    html.decode_entities_into(s[t.start..t.end], .Data, mut out)
+}
+
+/// The plain text inside a fragment, on one line.
+pub fn plain(s: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let piece = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let t = next(s, at)
+        if t.kind is .End { break }
+        if t.kind is .Text {
+            text_into(s, t, mut piece)
+            out.push_bytes(piece.view_of())
+        } else if t.is(s, "br") || t.is(s, "w:br") || t.is(s, "w:tab") || t.is(s, "w:p") {
+            out.push_byte(' ')
+        }
+        at = t.end
+    }
+    rreader.book.one_line(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Joins a link to the folder of the file it is in, and undoes percent escapes.
+pub fn resolve(from: str, href: str) -> str {
+    let clean = std.text.from_utf8_lossy(std.enc.percent_decode_bytes(href) ?? [])
+    if clean.starts_with("#") { return "$from$clean" }
+    let dir = std.path.parent(from) ?? ""
+    if dir.is_empty() || dir == "." { return std.path.normalize(clean) }
+    std.path.normalize("$dir/$clean")
+}

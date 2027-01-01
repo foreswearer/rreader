@@ -1,0 +1,125 @@
+/// The one shape every format decodes to: a flat list of blocks, and an index into it.
+namespace rreader.book
+
+/// What a block is, which decides how the page composer sets it.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Para
+    Heading
+    Quote
+    Verse
+    Center
+    Pre
+    Item
+    Note
+    Rule
+    Picture
+}
+
+pub const ITALIC: u8 = 1
+pub const BOLD: u8 = 2
+pub const SUPER: u8 = 4
+pub const MONO: u8 = 8
+
+/// Bytes `start..end` of a block's text set in `style` (a set of the flags above).
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub start: u64
+    pub end: u64
+    pub style: u8
+}
+
+pub struct Block {
+    pub kind: Kind
+    /// 1 to 6 on a heading, otherwise 0.
+    pub level: u8 = 0
+    pub text: str = ""
+    pub marks: Vec<Mark> = []
+    /// The place in `Book.pictures` of a `.Picture` block.
+    pub picture: u64 = 0
+    /// How wide the book asks for the picture to be, in points, or 0.
+    pub wide: u64 = 0
+    /// Whether the book leaves a gap above it, as between stanzas.
+    pub gap: bool = false
+}
+
+/// One line of the book's index (its table of contents).
+pub struct Entry {
+    pub title: str
+    pub depth: u8 = 0
+    pub block: u64
+}
+
+pub struct Book {
+    pub title: str = ""
+    pub author: str = ""
+    pub format: str = ""
+    pub blocks: Vec<Block> = []
+    pub index: Vec<Entry> = []
+    /// Encoded image files (JPEG, PNG, GIF, ...), decoded only when shown.
+    pub pictures: Vec<Vec<u8>> = []
+}
+
+/// Why a file cannot be read. `why` is a full sentence for the reader.
+pub struct Unreadable {
+    pub why: str
+}
+
+/// A place in a book that survives changes of font size and window: a block and a byte in it.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub block: u64 = 0
+    pub at: u64 = 0
+}
+
+pub fn Place.before(a: Place, b: Place) -> bool {
+    a.block < b.block || (a.block == b.block && a.at < b.at)
+}
+
+/// The last index entry at or before `p`.
+pub fn Book.entry_at(b: Book, p: Place) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..b.index.len() {
+        if b.index[i].block <= p.block { best = .Some(i) }
+    }
+    best
+}
+
+/// Fills an empty index from the headings, then drops entries that lead nowhere.
+pub fn Book.finish(mut b: Book) {
+    if b.index.is_empty() {
+        let top: u8 = 9
+        for x in b.blocks {
+            if x.kind is .Heading && x.level < top { top = x.level }
+        }
+        for i in 0..b.blocks.len() {
+            if b.blocks[i].kind is .Heading && b.blocks[i].level <= 3 {
+                let e = Entry { title: one_line(b.blocks[i].text), depth: b.blocks[i].level - top, block: i }
+                b.index.push(move e)
+            }
+        }
+    }
+    let n = b.blocks.len()
+    b.index.retain { e => e.block < n && !e.title.is_empty() }
+    if b.index.is_empty() && n > 0 {
+        let t = if b.title.is_empty() { "Start" } else { b.title.clone() }
+        b.index.push(Entry { title: move t, block: 0 })
+    }
+}
+
+/// `s` with line breaks and runs of blanks turned into single spaces.
+pub fn one_line(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let gap = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            gap = out.len() > 0
+        } else {
+            if gap { out.push_byte(' ') }
+            gap = false
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
