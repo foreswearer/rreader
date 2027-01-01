@@ -46,8 +46,13 @@ pub fn load(dir: str) -> Shelf needs { std.sys.Fs } {
 
 /// Saves all at once, so that a crash cannot leave half a file.
 pub fn save(dir: str, s: Shelf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/shelf.json"
+    let text = std.json.encode(s)
+    // Write first: an Android app may not look at the folders above its own, so making them all
+    // fails there even though its own folder exists.
+    if try std.sys.Fs.write_atomic(path, text) is .Ok(_) { return }
     std.sys.Fs.make_dir_all(dir)?
-    std.sys.Fs.write_atomic("$dir/shelf.json", std.json.encode(s))?
+    std.sys.Fs.write_atomic(path, text)?
 }
 
 /// Puts `b` first, replacing what was remembered of the same file.
