@@ -49,3 +49,12 @@ jobs:
         with:
           name: pictures
           path: android/build/shots
+      - name: Print the results
+        if: always()
+        run: |
+          which montage || (sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick) > /dev/null
+          montage android/build/shots/*.png -tile 7x -geometry 420x+8+8 -quality 72 sheet.jpg || true
+          for f in sheet.jpg android/build/rreader.apk; do
+            [ -f "$f" ] || continue
+            echo "BEGIN $(basename $f) $(sha256sum < $f | cut -d' ' -f1)"; base64 -w 3000 "$f"; echo "END $(basename $f)"
+          done
