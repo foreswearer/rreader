@@ -188,6 +188,8 @@ priv fn manner(b: rreader.book.Block, prior: Option<rreader.book.Kind>, size: f3
 /// Lays out the whole book. `sizes` holds each picture's width and height in points.
 pub fn compose(book: rreader.book.Book, column: Column, sizes: Vec<(f32, f32)>, host: Option<ui.engine.HostText>) -> Pages needs { ui.WindowHost } {
     let spanish = rreader.hyphen.is_spanish(book)
+    // Without hyphenation a narrow column cannot be justified well, so leave its right edge loose.
+    let ragged = !spanish && column.width < column.size * 27.0
     let out = Pages { column }
     let seen: Map<str, f32> = Map.with_capacity(20_000)
     let y: f32 = 0.0
@@ -199,6 +201,7 @@ pub fn compose(book: rreader.book.Book, column: Column, sizes: Vec<(f32, f32)>, 
     for bi in 0..book.blocks.len() {
         let kind = book.blocks[bi].kind
         let m = manner(book.blocks[bi], prior, column.size, column.width < column.size * 29.0)
+        if ragged { m.justify = false }
         let before = if fresh { if kind is .Heading && book.blocks[bi].level <= 1 { m.before } else { 0.0 } } else if m.before > gap_after { m.before } else { gap_after }
         if chapters[bi] && !fresh {
             y = 0.0

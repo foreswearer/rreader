@@ -57,14 +57,14 @@ pub fn open_book(mut s: State, path: str) needs { std.sys.Fs } {
 }
 
 /// Brings the shelf up to date and saves it.
-pub fn remember(mut s: State, dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+pub fn remember(mut s: State, dir: str) needs { std.sys.Fs } {
     if s.screen is .Book {
         let percent = (s.progress() * 100.0 + 0.5).to_u64()
         s.shelf.put(rreader.shelf.Shelved { path: s.path.clone(), title: s.book.title.clone(), author: s.book.author.clone(), format: s.book.format.clone(), block: s.place.block, at: s.place.at, percent })
     }
     s.shelf.folder = s.folder.clone()
     // Reading goes on even if the disk is full.
-    rreader.shelf.save(dir, s.shelf) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("rreader: your place could not be saved to $path") }
+    rreader.shelf.save(dir, s.shelf) catch { std.sys.IoError { path, kind, .. } => { s.log = "your place could not be saved to $path: $kind" } }
     s.moved = false
 }
 

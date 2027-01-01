@@ -10,6 +10,7 @@ extern service Bridge {
 /// Requests to MainActivity.ask.
 extern service Activity {
     fn ask(what: i32, value: i32) = "rreader_phone_ask"
+    fn log(text: [u8]) = "rreader_phone_log"
 }
 
 const ASK_FILE: i32 = 1
@@ -65,7 +66,7 @@ priv fn Phone.send(mut p: Phone, move msg: rreader.app.Msg) {
 }
 
 priv fn Phone.event(mut p: Phone, handle: u64, ev: ui.engine.HostEvent, text: [u8]) -> u32
-    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.AndroidViewHost, Activity } {
+    needs { std.sys.Fs, ui.WindowHost, ui.AndroidViewHost, Activity } {
     if !p.fonts {
         p.fonts = true
         let _ = ui.android.font(handle, rreader.page.FACE_TEXT, "fonts/regular.ttf", 0, false)
@@ -151,7 +152,7 @@ priv fn Phone.match_entry(mut p: Phone) {
 }
 
 /// Does what the screens asked for, and lays the book out again when its pages are stale.
-priv fn Phone.work(mut p: Phone, handle: u64) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Activity } {
+priv fn Phone.work(mut p: Phone, handle: u64) needs { std.sys.Fs, ui.WindowHost, Activity } {
     let size = p.surface.inner.window.vp()
     if size.w > 0.0 && (size.w != p.screen.state.w || size.h != p.screen.state.h) {
         p.screen.state.w = size.w
@@ -168,7 +169,7 @@ priv fn Phone.work(mut p: Phone, handle: u64) needs { std.sys.Fs, std.sys.Stdio,
         }
         .Delete { path } => {
             // Only ever the app's own copy.
-            if path.starts_with("${p.dir}/books/") { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("rreader: $path could not be removed") } }
+            if path.starts_with("${p.dir}/books/") { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => Activity.log("$path could not be removed") } }
             again = true
         }
         .Pick => Activity.ask(ASK_FILE, 0)
@@ -200,6 +201,10 @@ priv fn Phone.work(mut p: Phone, handle: u64) needs { std.sys.Fs, std.sys.Stdio,
         }
     }
     if p.screen.state.moved { rreader.app.remember(mut p.screen.state, p.dir) }
+    if !p.screen.state.log.is_empty() {
+        Activity.log(p.screen.state.log)
+        p.screen.state.log = ""
+    }
     if again { p.surface.inner.window.invalidate() }
 }
 

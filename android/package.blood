@@ -18,6 +18,7 @@ Package {
             "blood_android_register_view",
             "rreader_phone_load",
             "rreader_phone_ask",
+            "rreader_phone_log",
             "JNI_OnLoad",
         ]
         common: Link {

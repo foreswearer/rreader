@@ -132,6 +132,10 @@ priv fn window(first: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio,
             }
         }
         if s.moved { rreader.app.remember(mut s, dir) }
+        if !s.log.is_empty() {
+            std.sys.Stdio.eprintln("rreader: ${s.log}")
+            s.log = ""
+        }
         if again {
             r.invalidate_all()
             r.wake_now()

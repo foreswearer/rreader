@@ -34,21 +34,16 @@ at() { adb shell input tap $((w * $1 / 100)) $((h * $2 / 100)); }
 at 80 50; shot tapped-next
 adb shell input swipe $((w * 80 / 100)) $((h / 2)) $((w * 20 / 100)) $((h / 2)) 200; shot swiped-next
 adb shell input swipe $((w * 20 / 100)) $((h / 2)) $((w * 80 / 100)) $((h / 2)) 200; shot swiped-back
-adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1; adb pull -q /sdcard/ui.xml "$shots/ui.xml"
-press() { # taps the thing with this label, found through the accessibility tree
-  adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1
-  local b; b=$(adb shell cat /sdcard/ui.xml | tr '>' '\n' | grep -E "(text|content-desc)=\"$1" | head -1 | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p')
-  [ -n "$b" ] || { echo "no such label: $1"; return 1; }
-  set -- $b; adb shell input tap $((($1 + $3) / 2)) $((($2 + $4) / 2))
-}
-press Index || at 23 7; shot index
+at 24 8; shot index
 at 40 45; shot chapter-from-index; alive "the index"
-press Index || at 23 7; sleep 1; at 50 14; sleep 2; adb shell input text whale; shot search 4; alive "search"
+at 24 8; sleep 1; at 50 16; sleep 2; adb shell input text whale; shot search 4; alive "search"
 at 50 32; shot search-result 3
-press Day || at 92 7; sleep 1; press Sepia || at 92 7; shot night
+at 92 8; sleep 1; at 92 8; shot night
 adb shell settings put system accelerometer_rotation 0; adb shell settings put system user_rotation 1; shot sideways 4
 adb shell settings put system user_rotation 0; sleep 3; alive "rotating"
 adb shell input keyevent BACK; shot back-to-shelf; alive "Back"
 adb shell am force-stop $app; adb shell am start -W -n $app/.MainActivity; shot after-restart 5; alive "restarting"
-adb logcat -d | grep -iE "AndroidRuntime|FATAL|blood" | grep -v " D " | tail -30
+adb root > /dev/null; sleep 3
+adb shell "ls -laR /data/data/$app/files; cat /data/data/$app/files/shelf.json"; echo
+adb logcat -d | grep -iE "FATAL|rreader|libblood|DEBUG  " | grep -v " D " | tail -30
 echo "all steps ran"

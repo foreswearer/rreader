@@ -78,6 +78,8 @@ pub struct State {
     pub reveal: bool = false
     /// Whether drawings need the new text colour.
     pub repaint: bool = false
+    /// Something for the log, when the app's own files cannot be written.
+    pub log: str = ""
     /// Whether there is something new to remember.
     pub moved: bool = false
     pub todo: Todo = .Nothing
@@ -114,7 +116,8 @@ pub struct Frame {
     pub column: rreader.page.Column
 }
 
-pub fn State.is_narrow(s: State) -> bool { s.w < 640.0 }
+/// Whether the index has no room beside the page. A phone on its side is wide but very short.
+pub fn State.is_narrow(s: State) -> bool { s.w < 640.0 || (s.touch && s.h < 500.0) }
 
 pub fn State.frame(s: State) -> Frame {
     let size = s.shelf.size.to_f32()
@@ -271,15 +274,23 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .Escape => {
+            // Back on a phone closes what is open: the index, and then the book.
+            if s.touch && s.screen is .Book {
+                if s.peek && s.is_narrow() {
+                    s.peek = false
+                    cmds.focus(ui.Id.none())
+                } else {
+                    s.screen = .Shelf
+                    s.trouble = ""
+                }
+                return
+            }
             if !s.query.is_empty() || s.lit is .Some(_) {
                 s.query = ""
                 s.hits = []
                 s.lit = .None
             } else if s.peek {
                 s.peek = false
-            } else if s.touch && s.screen is .Book {
-                s.screen = .Shelf
-                s.trouble = ""
             }
         }
         .Wheel { dy, ns } => {

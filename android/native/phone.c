@@ -1,5 +1,7 @@
 // Lets the Blood side ask the Activity for something: a file, or a change of status bar.
+#include <android/log.h>
 #include <jni.h>
+#include <stddef.h>
 #include <stdint.h>
 
 static JavaVM *g_vm;
@@ -26,4 +28,8 @@ void rreader_phone_ask(int32_t what, int32_t value) {
     if ((*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return;
     (*env)->CallStaticVoidMethod(env, g_activity, g_ask, what, value);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+void rreader_phone_log(const uint8_t *text, size_t len) {
+    __android_log_print(ANDROID_LOG_WARN, "rreader", "%.*s", (int)(len < 4000 ? len : 4000), (const char *)text);
 }
