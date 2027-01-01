@@ -43,6 +43,9 @@ adb shell settings put system accelerometer_rotation 0; adb shell settings put s
 adb shell settings put system user_rotation 0; sleep 3; alive "rotating"
 adb shell input keyevent BACK; shot back-to-shelf; alive "Back"
 adb shell am force-stop $app; adb shell am start -W -n $app/.MainActivity; shot after-restart 5; alive "restarting"
+at 30 22; shot reopened 4; alive "reopening from the shelf"
+adb shell input keyevent BACK; sleep 2; at 50 32; shot picker 4
+adb shell input keyevent BACK; sleep 2; alive "the file picker"
 adb root > /dev/null; sleep 3
 adb shell "ls -laR /data/data/$app/files; cat /data/data/$app/files/shelf.json"; echo
 echo "--- what the app logged"; adb logcat -d -s rreader:V | tail -12; echo "--- refused"; adb logcat -d | grep "avc:.*rreader" | tail -5

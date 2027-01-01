@@ -11,6 +11,7 @@ extern service Bridge {
 extern service Activity {
     fn ask(what: i32, value: i32) = "rreader_phone_ask"
     fn log(text: [u8]) = "rreader_phone_log"
+    fn home(mut out: [u8]) -> u64 = "rreader_phone_home"
 }
 
 const ASK_FILE: i32 = 1
@@ -43,8 +44,10 @@ pub struct Phone {
     finger: f32 = 0.0
 }
 
-priv fn Phone.open(last: str) -> Phone needs { std.sys.Fs, std.sys.Env } {
-    let dir = rreader.shelf.home()
+priv fn Phone.open(last: str) -> Phone needs { std.sys.Fs, Activity } {
+    let room: Vec<u8> = Vec.filled(4096, 0)
+    let n = Activity.home(mut room)
+    let dir = std.text.from_utf8_lossy(room.view_of()[0..n])
     let first = !(std.sys.Fs.exists("$dir/shelf.json") ?? false)
     let state = rreader.app.State.with_shelf(rreader.shelf.load(dir))
     if first { state.shelf.size = 18 }
@@ -224,7 +227,7 @@ pub fn on_load(vm: u64, _reserved: u64) -> i32 needs { Bridge } {
 /// `snapshot` is the path of the book that was open when Android last stopped the app.
 @export("blood_android_open")
 pub fn open(snapshot: [u8]) -> u64 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Activity } {
         let p = Phone.open(std.text.from_utf8_lossy(snapshot))
         match move std.hot.try_box_new(move p) {
             .Ok(h) => h

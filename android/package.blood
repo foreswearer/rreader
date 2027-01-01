@@ -19,6 +19,7 @@ Package {
             "rreader_phone_load",
             "rreader_phone_ask",
             "rreader_phone_log",
+            "rreader_phone_home",
             "JNI_OnLoad",
         ]
         common: Link {
